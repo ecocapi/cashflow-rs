@@ -15,8 +15,8 @@
 use cashflow::application::portfolio::PortfolioStore;
 use cashflow::domain::indicators::IndicatorHistory;
 use cashflow::domain::prepayment::PrepaymentPolicy;
-use cashflow::infrastructure::curve_service::CurveService;
 use cashflow::infrastructure::csv_indicators::load_indicator_csv;
+use cashflow::infrastructure::curve_service::CurveService;
 use cashflow::interfaces::http::{router, AppState};
 use std::path::Path;
 use std::sync::Arc;
@@ -55,11 +55,17 @@ async fn main() {
     }
 
     let max_portfolios = env_or("CFCALC_MAX_PORTFOLIOS", "4").parse().unwrap_or(4);
-    let idle = env_or("CFCALC_PORTFOLIO_IDLE_S", "7200").parse().unwrap_or(7200);
+    let idle = env_or("CFCALC_PORTFOLIO_IDLE_S", "7200")
+        .parse()
+        .unwrap_or(7200);
     let prepayment = match env_or("CFCALC_PREPAYMENT", "off").trim() {
         "off" | "none" | "0" => None,
         spec => {
-            let spec = if spec.eq_ignore_ascii_case("standard") { "" } else { spec };
+            let spec = if spec.eq_ignore_ascii_case("standard") {
+                ""
+            } else {
+                spec
+            };
             match PrepaymentPolicy::parse(spec) {
                 Ok(p) => Some(Arc::new(p)),
                 Err(e) => {
@@ -69,7 +75,9 @@ async fn main() {
             }
         }
     };
-    let curves_timeout = env_or("CFCALC_CURVES_TIMEOUT_S", "20").parse().unwrap_or(20);
+    let curves_timeout = env_or("CFCALC_CURVES_TIMEOUT_S", "20")
+        .parse()
+        .unwrap_or(20);
     let curve_service = std::env::var("CFCALC_CURVES_URL")
         .ok()
         .filter(|v| !v.trim().is_empty())
@@ -77,7 +85,10 @@ async fn main() {
     let app = router(AppState {
         indicators: Arc::new(indicators),
         threads,
-        portfolios: Arc::new(PortfolioStore::new(max_portfolios, Duration::from_secs(idle))),
+        portfolios: Arc::new(PortfolioStore::new(
+            max_portfolios,
+            Duration::from_secs(idle),
+        )),
         prepayment,
         curve_service,
     });

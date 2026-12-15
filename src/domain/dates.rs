@@ -6,9 +6,13 @@ pub type Date = NaiveDate;
 pub fn parse_date(s: &str) -> Result<Date> {
     let s = s.trim();
     let s = s.split([' ', 'T']).next().unwrap_or(s);
-    NaiveDate::parse_from_str(s, "%Y-%m-%d")
+    let date = NaiveDate::parse_from_str(s, "%Y-%m-%d")
         .or_else(|_| NaiveDate::parse_from_str(s, "%d.%m.%Y"))
-        .map_err(|_| Error::new(format!("unsupported date format: {s:?}")))
+        .map_err(|_| Error::new(format!("unsupported date format: {s:?}")))?;
+    if !(1..=9999).contains(&date.year()) {
+        bail!("date year must be between 1 and 9999");
+    }
+    Ok(date)
 }
 
 pub trait DateExt {
@@ -67,16 +71,20 @@ impl Period {
         if s.eq_ignore_ascii_case("ENDDATE") {
             return Ok(Period::EndDate);
         }
-        let (num, unit) = s.split_at(s.len().saturating_sub(1));
+        let unit = s.chars().last().ok_or_else(|| Error::new("empty period"))?;
+        if !matches!(unit, 'M' | 'm' | 'D' | 'd') {
+            bail!("unsupported period: {s:?}");
+        }
+        let num = &s[..s.len() - 1];
         let n: u32 = num
             .parse()
             .map_err(|_| Error::new(format!("unsupported period: {s:?}")))?;
-        if n == 0 {
+        if n == 0 || n > 366_000 {
             bail!("unsupported period: {s:?}");
         }
         match unit {
-            "M" | "m" => Ok(Period::Months(n)),
-            "D" | "d" => Ok(Period::Days(n)),
+            'M' | 'm' if n <= 12_000 => Ok(Period::Months(n)),
+            'D' | 'd' => Ok(Period::Days(n)),
             _ => bail!("unsupported period: {s:?}"),
         }
     }
@@ -137,9 +145,6 @@ impl ScheduleRule {
                 }
             }
             Period::Days(step) => {
-                if self.day_num.is_some() {
-                    bail!("day_num is not supported for day periods");
-                }
                 let mut cand = anchor;
                 if after > anchor {
                     let skip = anchor.days_until(after) / step as i32;
@@ -158,8 +163,33 @@ impl ScheduleRule {
     }
 
     pub fn schedule(&self, after: Date, end: Date, include_end: bool) -> Result<Vec<Date>> {
+        self.payment_dates(after, end, include_end, true)
+    }
+
+    pub(crate) fn payment_dates(
+        &self,
+        after: Date,
+        end: Date,
+        include_end: bool,
+        merge_final_stub: bool,
+    ) -> Result<Vec<Date>> {
         let mut dates = self.dates_between(after, end)?;
         if include_end && end > after && dates.last() != Some(&end) {
+            if let (Some(last), Some(period)) = (dates.last().copied(), self.period) {
+                let full_period_end = match period {
+                    Period::Months(n) => correct_date(
+                        self.day_num
+                            .or_else(|| self.start_date.map(|d| d.day() as i32))
+                            .unwrap_or(last.day() as i32),
+                        last.add_months(n as i32),
+                    )?,
+                    Period::Days(n) => last.add_days(n as i32),
+                    Period::EndDate => end,
+                };
+                if merge_final_stub && full_period_end > end {
+                    dates.pop();
+                }
+            }
             dates.push(end);
         }
         Ok(dates)

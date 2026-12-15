@@ -3,7 +3,7 @@ use cashflow::curves::Compounding;
 use std::path::PathBuf;
 
 const USAGE: &str = "\
-curve_admin — хранилище и история загрузок кривых
+curve_admin – хранилище и история загрузок кривых
 
 Команды:
   curve_admin init --db FILE

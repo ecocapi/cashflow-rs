@@ -1,6 +1,6 @@
 use super::dto::{
     deal_dto, records_to_table, CurveDto, CurvePointDto, ErrorDto, IndicatorDto, PrepaymentDto,
-    ValuationRequest, ValuationResponse,
+    ScenarioTotalDto, ValuationRequest, ValuationResponse,
 };
 use super::portfolio;
 use crate::application::portfolio::PortfolioStore;
@@ -11,15 +11,15 @@ use crate::domain::dates::parse_date;
 use crate::domain::error::{Error, Result};
 use crate::domain::indicators::IndicatorHistory;
 use crate::domain::prepayment::PrepaymentPolicy;
-use crate::infrastructure::csv_deals::parse_deal_records;
+use crate::infrastructure::csv_deals::parse_deal_batch;
 use crate::infrastructure::curve_service::CurveService;
-use std::collections::BTreeSet;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::json;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -46,7 +46,8 @@ pub fn prepayment_policy(
         None => Ok(state.prepayment.clone()),
         Some(p) if !p.enabled => Ok(None),
         Some(p) => {
-            let policy = PrepaymentPolicy::standard().with_rates(p.rates.iter().map(|(k, v)| (k, *v)));
+            let policy =
+                PrepaymentPolicy::standard().with_rates(p.rates.iter().map(|(k, v)| (k, *v)));
             policy.validate().map_err(invalid)?;
             Ok(Some(Arc::new(policy)))
         }
@@ -64,7 +65,11 @@ pub fn curve_service(state: &AppState) -> std::result::Result<&CurveService, Api
 }
 
 pub fn upstream(e: Error) -> ApiError {
-    ApiError(StatusCode::BAD_GATEWAY, "curve_service_error", e.to_string())
+    ApiError(
+        StatusCode::BAD_GATEWAY,
+        "curve_service_error",
+        e.to_string(),
+    )
 }
 
 pub fn router(state: AppState) -> Router {
@@ -108,7 +113,13 @@ async fn curves_on(
     let service = curve_service(&state)?.clone();
     let (trade_date, curves) = tokio::task::spawn_blocking(move || service.curves(&date))
         .await
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()))?
+        .map_err(|e| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                e.to_string(),
+            )
+        })?
         .map_err(upstream)?;
     Ok(Json(json!({
         "trade_date": trade_date,
@@ -122,8 +133,16 @@ async fn curves_on(
 
 /// Standard prepayment rates and whether they apply by default.
 async fn prepayment_defaults(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let policy = state.prepayment.as_deref().cloned().unwrap_or_else(PrepaymentPolicy::standard);
-    Json(json!({"default_enabled": state.prepayment.is_some(), "rates": policy.rates()}))
+    let policy = state
+        .prepayment
+        .as_deref()
+        .cloned()
+        .unwrap_or_else(PrepaymentPolicy::standard);
+    Json(json!({
+        "default_enabled": state.prepayment.is_some(),
+        "rates": policy.rates(),
+        "max_cpr": crate::domain::prepayment::max_annual_cpr(),
+    }))
 }
 
 pub struct ApiError(pub StatusCode, pub &'static str, pub String);
@@ -202,10 +221,27 @@ fn value(
     }
     let indicators = merged_indicators(&state, &req.indicators)?;
     let (columns, rows) = records_to_table(&req.deals);
-    let deals = parse_deal_records(&columns, &rows).map_err(invalid)?;
+    let batch = parse_deal_batch(&columns, &rows, None, state.threads).map_err(invalid)?;
+    let rejected = batch.rejected;
+    let mut seen = std::collections::HashSet::new();
+    let mut rejected = rejected;
+    let mut deals = Vec::new();
+    for deal in batch.deals {
+        if seen.insert(deal.deal_id) {
+            deals.push(deal);
+        } else {
+            rejected.push(crate::infrastructure::csv_deals::RejectedRow {
+                line: 0,
+                deal_id: Some(deal.deal_id),
+                error: "duplicate deal_id".into(),
+            });
+        }
+    }
     if req.curves_from_service {
         if !req.curves.is_empty() {
-            return Err(invalid(Error::new("pass either curves or curves_from_service, not both")));
+            return Err(invalid(Error::new(
+                "pass either curves or curves_from_service, not both",
+            )));
         }
         let service = curve_service(&state)?;
         let dates: BTreeSet<_> = deals.iter().map(|d| d.report_date).collect();
@@ -220,7 +256,10 @@ fn value(
                     points: c
                         .points
                         .into_iter()
-                        .map(|(tenor_days, zero_rate_percent)| CurvePointDto { tenor_days, zero_rate_percent })
+                        .map(|(tenor_days, zero_rate_percent)| CurvePointDto {
+                            tenor_days,
+                            zero_rate_percent,
+                        })
                         .collect(),
                 });
             }
@@ -251,19 +290,50 @@ fn value(
     };
     let service = ValuationService::new(indicators.as_ref(), &curves, cfg, state.threads);
     let valuations = service.value(&deals, CURVE_TYPE, &scenarios);
-    let totals = scenario_totals(&valuations, &scenarios);
+    let mut totals = scenario_totals(&valuations, &scenarios);
+    for total in &mut totals {
+        total.failed += rejected.len();
+    }
+    let base = scenarios.iter().position(|name| name == "BASE");
+    let scenarios_out = totals
+        .iter()
+        .enumerate()
+        .map(|(i, total)| {
+            let mut row = ScenarioTotalDto::from(total);
+            if let Some(base) = base {
+                // Scenario totals can include different successful deals. Compare matched deals only.
+                let (n, delta) = valuations
+                    .iter()
+                    .filter_map(|deal| {
+                        let b = deal.scenarios[base].as_ref().ok()?;
+                        let s = deal.scenarios[i].as_ref().ok()?;
+                        Some(s.summary.npv - b.summary.npv)
+                    })
+                    .fold((0, 0.0), |(n, sum), delta| (n + 1, sum + delta));
+                if n > 0 {
+                    row.delta_npv = Some(delta);
+                    row.delta_npv_deals = Some(n);
+                }
+            }
+            row
+        })
+        .collect();
     Ok(ValuationResponse {
-        scenarios: totals.iter().map(Into::into).collect(),
+        scenarios: scenarios_out,
         deals: valuations
             .iter()
             .map(|v| deal_dto(v, &scenarios, req.include_cashflows))
             .collect(),
-        deal_count: deals.len(),
+        deal_count: req.deals.len(),
+        rejected_total: rejected.len(),
+        rejected: rejected
+            .iter()
+            .map(super::portfolio::RejectedDto::from)
+            .collect(),
         elapsed_ms: started.elapsed().as_secs_f64() * 1e3,
     })
 }
 
-/// Server indicator histories with the request's series merged over them.
 pub fn merged_indicators(
     state: &AppState,
     extra: &[IndicatorDto],
@@ -279,7 +349,14 @@ pub fn merged_indicators(
             .map(|p| Ok((parse_date(&p.effective_date)?, p.rate_percent / 100.0)))
             .collect::<Result<Vec<_>>>()
             .map_err(invalid)?;
-        merged.insert(&ind.code, points).map_err(invalid)?;
+        if let Some(date) = &ind.forecast_as_of {
+            let as_of = parse_date(date).map_err(invalid)?;
+            merged
+                .insert_forecast(&ind.code, as_of, points)
+                .map_err(invalid)?;
+        } else {
+            merged.insert(&ind.code, points).map_err(invalid)?;
+        }
     }
     Ok(Arc::new(merged))
 }

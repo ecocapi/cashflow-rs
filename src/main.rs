@@ -4,8 +4,8 @@ use cashflow::domain::curves::Compounding;
 use cashflow::domain::indicators::IndicatorHistory;
 use cashflow::domain::valuation::DealSummary;
 use cashflow::infrastructure::csv_curves::load_curve_csv;
-use cashflow::infrastructure::csv_deals::for_each_deal_chunk;
-use cashflow::infrastructure::csv_indicators::load_indicator_csv;
+use cashflow::infrastructure::csv_deals::for_each_deal_batch;
+use cashflow::infrastructure::csv_indicators::{load_forecast_csv, load_indicator_csv};
 use cashflow::infrastructure::sqlite_curve_store::CurveStore;
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -14,18 +14,19 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 const USAGE: &str = "\
-cfcalc — расчёт и дисконтирование денежных потоков
+cfcalc – расчёт и дисконтирование денежных потоков
 
 Использование:
   cfcalc (--discount-curve FILE | --curve-db FILE) [--deals FILE]
-         [--curve-type NAME] [--scenario NAME] [--indicator CODE=FILE]...
+         [--curve-type NAME] [--scenario NAME] [--indicator CODE=FILE]... [--forecast CODE=FILE]...
          [--discount-compounding continuous|annual] [--deal-id 1,16,29]
          [--out FILE] [--summary FILE] [--threads N] [--chunk-size N]
-         [--act-act-as-365] [--prepayment standard|CODE=CPR,...]
+         [--act-act-as-365] [--repricing-rates] [--prepayment standard|CODE=CPR,...]
 
-  --deals FILE          CSV сделок (`;`), по умолчанию data/deals.csv
+  --deals FILE          CSV сделок (`;`), по умолчанию data/prepayments_deals.csv
   --indicator CODE=FILE история индикатора effective_date;rate_percent
                         (по умолчанию CBKEY1M=data/cbkey1m.csv)
+  --forecast CODE=FILE  прогноз forecast_as_of;effective_date;rate_percent
   --discount-curve FILE узлы curve_date;currency;tenor_days;zero_rate_percent
   --curve-db FILE        SQLite-хранилище, подготовленное curve_admin
   --curve-type NAME      тип кривой (по умолчанию G_CURVE)
@@ -34,8 +35,9 @@ cfcalc — расчёт и дисконтирование денежных по�
   --deal-id LIST        считать только эти сделки
   --out FILE            CSV с потоками (по умолчанию stdout)
   --summary FILE        CSV с итогами по сделкам
-  --threads N           число потоков (по умолчанию — все ядра)
+  --threads N           число потоков (по умолчанию – все ядра)
   --chunk-size N        сделок в одном чанке (по умолчанию 10000)
+  --repricing-rates     добавить ставку на дату пересмотра в CSV потоков
   --act-act-as-365      считать ACT/ACT как ACT/365 (как в эталонном Excel)
   --prepayment SPEC     досрочные погашения по behavior_model_cd: standard — ставки CPR
                         по умолчанию, CODE=CPR[,CODE=CPR] — поверх них
@@ -45,6 +47,7 @@ cfcalc — расчёт и дисконтирование денежных по�
 struct Args {
     deals: PathBuf,
     indicators: Vec<(String, PathBuf)>,
+    forecasts: Vec<(String, PathBuf)>,
     discount_curve: Option<PathBuf>,
     curve_db: Option<PathBuf>,
     curve_type: String,
@@ -56,11 +59,13 @@ struct Args {
     threads: usize,
     chunk_size: usize,
     cfg: CalcConfig,
+    repricing_rates: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut deals = PathBuf::from("data/deals.csv");
+    let mut deals = PathBuf::from("data/prepayments_deals.csv");
     let mut indicators = Vec::new();
+    let mut forecasts = Vec::new();
     let mut discount_curve = None;
     let mut curve_db = None;
     let mut curve_type = String::from("G_CURVE");
@@ -73,6 +78,7 @@ fn parse_args() -> Result<Args, String> {
         .map(|n| n.get())
         .unwrap_or(1);
     let mut chunk_size = 10_000;
+    let mut repricing_rates = false;
     let mut cfg = CalcConfig::default();
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -83,12 +89,18 @@ fn parse_args() -> Result<Args, String> {
                 std::process::exit(0);
             }
             "--deals" => deals = val("--deals")?.into(),
-            "--indicator" => {
-                let value = val("--indicator")?;
+            "--indicator" | "--forecast" => {
+                let value = val(&arg)?;
                 let (code, path) = value
                     .split_once('=')
-                    .ok_or("--indicator expects CODE=FILE")?;
-                indicators.push((code.to_string(), path.into()));
+                    .filter(|(code, path)| !code.trim().is_empty() && !path.trim().is_empty())
+                    .ok_or_else(|| format!("{arg} expects CODE=FILE"))?;
+                let files = if arg == "--indicator" {
+                    &mut indicators
+                } else {
+                    &mut forecasts
+                };
+                files.push((code.trim().to_string(), path.into()));
             }
             "--discount-curve" => discount_curve = Some(val("--discount-curve")?.into()),
             "--curve-db" => curve_db = Some(val("--curve-db")?.into()),
@@ -117,10 +129,15 @@ fn parse_args() -> Result<Args, String> {
                     .parse()
                     .map_err(|_| "bad --chunk-size")?
             }
+            "--repricing-rates" => repricing_rates = true,
             "--act-act-as-365" => cfg.act_act_as_365 = true,
             "--prepayment" => {
                 let spec = val("--prepayment")?;
-                let spec = if spec.eq_ignore_ascii_case("standard") { String::new() } else { spec };
+                let spec = if spec.eq_ignore_ascii_case("standard") {
+                    String::new()
+                } else {
+                    spec
+                };
                 let policy = cashflow::domain::prepayment::PrepaymentPolicy::parse(&spec)
                     .map_err(|e| e.to_string())?;
                 cfg.prepayment = Some(std::sync::Arc::new(policy));
@@ -142,6 +159,7 @@ fn parse_args() -> Result<Args, String> {
     Ok(Args {
         deals,
         indicators,
+        forecasts,
         discount_curve,
         curve_db,
         curve_type,
@@ -153,6 +171,7 @@ fn parse_args() -> Result<Args, String> {
         threads,
         chunk_size,
         cfg,
+        repricing_rates,
     })
 }
 
@@ -172,6 +191,9 @@ fn run() -> Result<(), String> {
     for (code, path) in &args.indicators {
         load_indicator_csv(&mut indicators, code, path).map_err(|e| e.to_string())?;
     }
+    for (code, path) in &args.forecasts {
+        load_forecast_csv(&mut indicators, code, path).map_err(|e| e.to_string())?;
+    }
     let curves = match (&args.discount_curve, &args.curve_db) {
         (Some(path), None) => load_curve_csv(path, args.compounding),
         (None, Some(path)) => CurveStore::open(path).and_then(|store| store.load_curve_set()),
@@ -181,7 +203,8 @@ fn run() -> Result<(), String> {
 
     let mut output = output_writer(&args.out)?;
     output
-        .write_all(b"deal_id;cashflow_date;currency;interest_period_start;interest_period_end;principal_cf;interest_cf;total_cf;balance_before;balance_after;curve_date;discount_time;zero_rate;discount_factor;discounted_principal_cf;discounted_interest_cf;discounted_total_cf;subsidy_cf;prepayment_cf;discounted_subsidy_cf;discounted_prepayment_cf\n")
+        .write_all(b"deal_id;cashflow_date;event_type;currency;interest_period_start;interest_period_end;principal_cf;interest_cf;total_cf;balance_before;balance_after;curve_date;discount_time;zero_rate;discount_factor;discounted_principal_cf;discounted_interest_cf;discounted_total_cf")
+        .and_then(|_| output.write_all(if args.repricing_rates { b";repricing_rate\n" } else { b"\n" }))
         .map_err(|e| e.to_string())?;
     let mut summary_output = args
         .summary
@@ -194,7 +217,7 @@ fn run() -> Result<(), String> {
         .transpose()?;
     if let Some(writer) = summary_output.as_mut() {
         writer
-            .write_all(b"deal_id;principal;interest;total_cf;pv_principal;pv_interest;npv\n")
+            .write_all(b"deal_id;principal;interest;total_cf;pv_principal;pv_interest;npv;scheduled_principal;prepayment;main_interest;subsidy\n")
             .map_err(|e| e.to_string())?;
     }
 
@@ -205,7 +228,25 @@ fn run() -> Result<(), String> {
     let mut errors = 0usize;
     let mut line = String::with_capacity(512);
 
-    for_each_deal_chunk(&args.deals, args.chunk_size, |mut deals| {
+    for_each_deal_batch(&args.deals, args.chunk_size, |batch| {
+        let mut deals = batch.deals;
+        for rejected in batch.rejected {
+            if args
+                .deal_ids
+                .as_ref()
+                .is_none_or(|ids| rejected.deal_id.is_some_and(|id| ids.contains(&id)))
+            {
+                if let Some(id) = rejected.deal_id {
+                    found.insert(id);
+                }
+                errors += 1;
+                deal_count += 1;
+                eprintln!(
+                    "ERROR line={} deal_id={:?}: {}",
+                    rejected.line, rejected.deal_id, rejected.error
+                );
+            }
+        }
         if let Some(wanted) = &args.deal_ids {
             deals.retain(|deal| {
                 let keep = wanted.contains(&deal.deal_id);
@@ -218,7 +259,17 @@ fn run() -> Result<(), String> {
         deal_count += deals.len();
         let scenarios = [args.scenario.clone()];
         let service = ValuationService::new(&indicators, &curves, args.cfg.clone(), args.threads);
-        for valuation in service.value(&deals, &args.curve_type, &scenarios) {
+        for (deal, valuation) in
+            deals
+                .iter()
+                .zip(service.value(&deals, &args.curve_type, &scenarios))
+        {
+            for warning in &valuation.warnings {
+                eprintln!(
+                    "WARNING deal_id={} {} {}: {}",
+                    valuation.deal_id, warning.code, warning.field, warning.message
+                );
+            }
             let discounted = match valuation
                 .scenarios
                 .into_iter()
@@ -236,6 +287,25 @@ fn run() -> Result<(), String> {
             for discounted_cf in &discounted.cashflows {
                 line.clear();
                 write_cashflow(&mut line, discounted_cf);
+                if args.repricing_rates {
+                    line.push(';');
+                    let cf = &discounted_cf.cashflow;
+                    let spec = match cf.event_type {
+                        cashflow::EventType::Repricing => Some(&deal.rate_spec),
+                        cashflow::EventType::SubRepricing => deal.sub_rate_spec.as_ref(),
+                        _ => None,
+                    };
+                    if let Some(spec) = spec {
+                        let rates = cashflow::rates::RateEngine::new(
+                            deal,
+                            &indicators,
+                            args.cfg.day_count(deal),
+                        );
+                        let rate = rates.annual_rate_on(spec, cf.cashflow_date)?;
+                        let _ = write!(line, "{rate}");
+                    }
+                }
+                line.push('\n');
                 output
                     .write_all(line.as_bytes())
                     .map_err(|e| cashflow::Error::new(e.to_string()))?;
@@ -247,12 +317,7 @@ fn run() -> Result<(), String> {
                     .write_all(line.as_bytes())
                     .map_err(|e| cashflow::Error::new(e.to_string()))?;
             }
-            total.principal += summary.principal;
-            total.interest += summary.interest;
-            total.total_cf += summary.total_cf;
-            total.pv_principal += summary.pv_principal;
-            total.pv_interest += summary.pv_interest;
-            total.npv += summary.npv;
+            total.add(&summary);
             ok_count += 1;
         }
         output
@@ -300,11 +365,12 @@ fn run() -> Result<(), String> {
 
 fn write_cashflow(line: &mut String, discounted: &cashflow::DiscountedCashFlow) {
     let cf = &discounted.cashflow;
-    let _ = writeln!(
+    let _ = write!(
         line,
-        "{};{};{};{};{};{:.2};{:.2};{:.2};{:.2};{:.2};{};{:.10};{:.10};{:.12};{:.2};{:.2};{:.2};{:.2};{:.2};{:.2};{:.2}",
+        "{};{};{};{};{};{};{:.2};{:.2};{:.2};{:.2};{:.2};{};{:.10};{:.10};{:.12};{:.2};{:.2};{:.2}",
         cf.deal_id,
         cf.cashflow_date,
+        cf.event_type,
         cf.currency,
         cf.interest_period_start,
         cf.interest_period_end,
@@ -319,11 +385,7 @@ fn write_cashflow(line: &mut String, discounted: &cashflow::DiscountedCashFlow) 
         discounted.discount_factor,
         discounted.discounted_principal_cf,
         discounted.discounted_interest_cf,
-        discounted.discounted_total_cf,
-        cf.subsidy_cf,
-        cf.prepayment_cf,
-        discounted.discounted_subsidy_cf,
-        discounted.discounted_prepayment_cf
+        discounted.discounted_total_cf
     );
 }
 
@@ -336,13 +398,17 @@ fn write_summary(line: &mut String, summary: &DealSummary) {
 fn write_summary_values(line: &mut String, summary: &DealSummary) {
     let _ = write!(
         line,
-        "{:.2};{:.2};{:.2};{:.2};{:.2};{:.2}",
+        "{:.2};{:.2};{:.2};{:.2};{:.2};{:.2};{:.2};{:.2};{:.2};{:.2}",
         summary.principal,
         summary.interest,
         summary.total_cf,
         summary.pv_principal,
         summary.pv_interest,
-        summary.npv
+        summary.npv,
+        summary.scheduled_principal,
+        summary.prepayment,
+        summary.main_interest,
+        summary.subsidy
     );
 }
 

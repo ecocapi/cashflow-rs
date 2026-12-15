@@ -13,8 +13,12 @@
 //! ```
 
 use super::dto::{records_to_table, CurvePointDto, IndicatorDto, PrepaymentDto};
-use super::router::{curve_service, invalid, merged_indicators, prepayment_policy, upstream, ApiError, AppState};
-use crate::application::portfolio::{BehaviourStats, CurveSetTables, DealError, Portfolio, ValuationQuery};
+use super::router::{
+    curve_service, invalid, merged_indicators, prepayment_policy, upstream, ApiError, AppState,
+};
+use crate::application::portfolio::{
+    BehaviourStats, CurveSetTables, DealError, Portfolio, ValuationQuery,
+};
 use crate::domain::cashflow::CalcConfig;
 use crate::domain::curves::{Compounding, CurvePoint, ZeroCurve};
 use crate::domain::dates::{parse_date, Date};
@@ -128,7 +132,11 @@ pub struct RejectedDto {
 
 impl From<&RejectedRow> for RejectedDto {
     fn from(r: &RejectedRow) -> Self {
-        Self { index: r.line, deal_id: r.deal_id, error: r.error.clone() }
+        Self {
+            index: r.line,
+            deal_id: r.deal_id,
+            error: r.error.clone(),
+        }
     }
 }
 
@@ -140,7 +148,10 @@ pub struct DealErrorDto {
 
 impl From<&DealError> for DealErrorDto {
     fn from(e: &DealError) -> Self {
-        Self { deal_id: e.deal_id, error: e.error.clone() }
+        Self {
+            deal_id: e.deal_id,
+            error: e.error.clone(),
+        }
     }
 }
 
@@ -148,6 +159,8 @@ impl From<&DealError> for DealErrorDto {
 pub struct SetTotalsDto {
     pub name: String,
     pub npv: BTreeMap<String, f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delta_npv: Option<BTreeMap<String, f64>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -156,23 +169,30 @@ pub struct DealValuesDto {
     pub outstanding: f64,
     /// One map per curve set (only the first set unless `only_ids` was used).
     pub npv: Vec<BTreeMap<String, f64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delta_npv: Option<Vec<BTreeMap<String, f64>>>,
 }
 
-fn blocking<T: Send + 'static>(
+async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> std::result::Result<T, ApiError> + Send + 'static,
-) -> impl std::future::Future<Output = std::result::Result<T, ApiError>> {
-    async move {
-        tokio::task::spawn_blocking(f)
-            .await
-            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()))?
-    }
+) -> std::result::Result<T, ApiError> {
+    tokio::task::spawn_blocking(f).await.map_err(|e| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            e.to_string(),
+        )
+    })?
 }
 
 fn find(state: &AppState, id: &str) -> std::result::Result<Arc<Portfolio>, ApiError> {
-    state
-        .portfolios
-        .get(id)
-        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", format!("portfolio {id} not found")))
+    state.portfolios.get(id).ok_or_else(|| {
+        ApiError(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("portfolio {id} not found"),
+        )
+    })
 }
 
 pub async fn create(
@@ -218,7 +238,11 @@ pub async fn upload(
     let p = find(&state, &id)?;
     blocking(move || {
         let (columns, rows) = records_to_table(&req.deals);
-        let currency = req.currency.as_deref().map(str::trim).filter(|c| !c.is_empty());
+        let currency = req
+            .currency
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty());
         let batch = parse_deal_batch(&columns, &rows, currency, p.threads()).map_err(invalid)?;
         let r = p.upload(batch).map_err(conflict)?;
         Ok(Json(serde_json::json!({
@@ -227,6 +251,8 @@ pub async fn upload(
             "rejected_total": r.rejected_total,
             "rejected": r.rejected.iter().map(RejectedDto::from).collect::<Vec<_>>(),
             "total": r.total,
+            "warnings": r.warnings,
+            "warnings_total": r.warnings_total,
         })))
     })
     .await
@@ -260,6 +286,8 @@ pub async fn seal(
             "rejected": r.rejected.iter().map(RejectedDto::from).collect::<Vec<_>>(),
             "behaviour": behaviour_json(&p.behaviour()),
             "elapsed_ms": r.elapsed.as_secs_f64() * 1e3,
+            "warnings": r.warnings,
+            "warnings_total": r.warnings_total,
         })))
     })
     .await
@@ -272,17 +300,26 @@ fn behaviour_json(b: &BehaviourStats) -> Value {
             "deals": b.prepaying,
             "by_model": b.by_model.iter().map(|(k, (n, cpr))| (k.clone(), serde_json::json!({"deals": n, "cpr": cpr}))).collect::<serde_json::Map<_, _>>(),
             "unknown_models": b.unknown_models,
+            "deal_settings": b.own_settings,
         },
         "subsidy": {"deals": b.subsidised, "principal": b.subsidised_principal},
     })
 }
 
 /// Replaces `curve_date` sets by the curve service's curves of that date.
-fn resolve_service_curves(state: &AppState, req: &mut PortfolioValuationRequest) -> std::result::Result<(), ApiError> {
+fn resolve_service_curves(
+    state: &AppState,
+    req: &mut PortfolioValuationRequest,
+) -> std::result::Result<(), ApiError> {
     for set in &mut req.curve_sets {
-        let Some(date) = set.curve_date.take() else { continue };
+        let Some(date) = set.curve_date.take() else {
+            continue;
+        };
         if !set.curves.is_empty() {
-            return Err(invalid(Error::new(format!("curve set {:?}: pass either curves or curve_date", set.name))));
+            return Err(invalid(Error::new(format!(
+                "curve set {:?}: pass either curves or curve_date",
+                set.name
+            ))));
         }
         parse_date(&date).map_err(invalid)?;
         let (_, curves) = curve_service(state)?.curves(&date).map_err(upstream)?;
@@ -295,7 +332,10 @@ fn resolve_service_curves(state: &AppState, req: &mut PortfolioValuationRequest)
                 points: c
                     .points
                     .into_iter()
-                    .map(|(tenor_days, zero_rate_percent)| CurvePointDto { tenor_days, zero_rate_percent })
+                    .map(|(tenor_days, zero_rate_percent)| CurvePointDto {
+                        tenor_days,
+                        zero_rate_percent,
+                    })
                     .collect(),
             })
             .collect();
@@ -305,7 +345,9 @@ fn resolve_service_curves(state: &AppState, req: &mut PortfolioValuationRequest)
 
 fn scenario_list(req: &PortfolioValuationRequest) -> Vec<String> {
     match &req.scenarios {
-        Some(list) if !list.is_empty() => list.iter().map(|s| s.trim().to_ascii_uppercase()).collect(),
+        Some(list) if !list.is_empty() => {
+            list.iter().map(|s| s.trim().to_ascii_uppercase()).collect()
+        }
         _ => {
             let mut seen: Vec<String> = Vec::new();
             for c in req.curve_sets.iter().flat_map(|s| &s.curves) {
@@ -337,9 +379,19 @@ fn build_query(p: &Portfolio, req: PortfolioValuationRequest) -> Result<Valuatio
             let points = c
                 .points
                 .iter()
-                .map(|x| CurvePoint { tenor_days: x.tenor_days, zero_rate: x.zero_rate_percent / 100.0 })
+                .map(|x| CurvePoint {
+                    tenor_days: x.tenor_days,
+                    zero_rate: x.zero_rate_percent / 100.0,
+                })
                 .collect();
-            curves.push(ZeroCurve::new_named(CURVE_TYPE, as_of, &c.currency, &c.scenario, points, compounding)?);
+            curves.push(ZeroCurve::new_named(
+                CURVE_TYPE,
+                as_of,
+                &c.currency,
+                &c.scenario,
+                points,
+                compounding,
+            )?);
         }
         sets.push(CurveSetTables::new(set.name, curves, &scenarios, max_days)?);
     }
@@ -364,12 +416,28 @@ pub async fn valuations(
         let q = build_query(&p, req).map_err(invalid)?;
         let out = p.value(&q).map_err(invalid)?;
         let scen = &q.scenarios;
-        let as_map = |v: &[f64]| scen.iter().cloned().zip(v.iter().copied()).collect::<BTreeMap<_, _>>();
+        let as_map = |v: &[f64]| {
+            scen.iter()
+                .cloned()
+                .zip(v.iter().copied())
+                .collect::<BTreeMap<_, _>>()
+        };
+        let base = scen.iter().position(|name| name == "BASE");
+        let delta_map = |values: &[f64], base: usize| {
+            scen.iter()
+                .cloned()
+                .zip(values.iter().map(|npv| npv - values[base]))
+                .collect::<BTreeMap<_, _>>()
+        };
         let sets: Vec<SetTotalsDto> = q
             .sets
             .iter()
             .zip(&out.totals)
-            .map(|(s, t)| SetTotalsDto { name: s.name.clone(), npv: as_map(t) })
+            .map(|(s, t)| SetTotalsDto {
+                name: s.name.clone(),
+                npv: as_map(t),
+                delta_npv: base.filter(|_| out.valued > 0).map(|i| delta_map(t, i)),
+            })
             .collect();
         let deals: Vec<DealValuesDto> = out
             .deals
@@ -378,6 +446,7 @@ pub async fn valuations(
                 deal_id: d.deal_id,
                 outstanding: d.outstanding,
                 npv: d.npv.iter().map(|v| as_map(v)).collect(),
+                delta_npv: base.map(|i| d.npv.iter().map(|v| delta_map(v, i)).collect()),
             })
             .collect();
         Ok(Json(serde_json::json!({

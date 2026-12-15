@@ -3,15 +3,17 @@ use crate::domain::curves::ZeroCurve;
 use crate::domain::discounting::discount_cashflow;
 use crate::domain::error::Result;
 use crate::domain::indicators::IndicatorSource;
-use crate::domain::model::{CashFlow, Deal, DiscountedCashFlow};
+use crate::domain::model::{CalculationWarning, CashFlow, Deal, DiscountedCashFlow, EventType};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DealSummary {
     pub deal_id: i64,
     pub principal: f64,
-    pub interest: f64,
-    pub subsidy: f64,
+    pub scheduled_principal: f64,
     pub prepayment: f64,
+    pub interest: f64,
+    pub main_interest: f64,
+    pub subsidy: f64,
     pub total_cf: f64,
     pub pv_principal: f64,
     pub pv_interest: f64,
@@ -23,9 +25,11 @@ pub struct DealSummary {
 impl DealSummary {
     pub fn add(&mut self, other: &DealSummary) {
         self.principal += other.principal;
-        self.interest += other.interest;
-        self.subsidy += other.subsidy;
+        self.scheduled_principal += other.scheduled_principal;
         self.prepayment += other.prepayment;
+        self.interest += other.interest;
+        self.main_interest += other.main_interest;
+        self.subsidy += other.subsidy;
         self.total_cf += other.total_cf;
         self.pv_principal += other.pv_principal;
         self.pv_interest += other.pv_interest;
@@ -40,6 +44,7 @@ pub struct DealResult {
     pub deal_id: i64,
     pub cashflows: Vec<CashFlow>,
     pub summary: DealSummary,
+    pub warnings: Vec<CalculationWarning>,
 }
 
 #[derive(Clone, Debug)]
@@ -55,6 +60,8 @@ pub fn calculate_deal(
     indicators: &dyn IndicatorSource,
     cfg: &CalcConfig,
 ) -> Result<DealResult> {
+    let normalized = crate::domain::validation::normalize_deal(deal)?;
+    let deal = &normalized;
     let cashflows = build_cashflows(deal, indicators, cfg)
         .map_err(|e| e.context(format!("deal_id={}", deal.deal_id)))?;
     let mut summary = DealSummary {
@@ -64,14 +71,26 @@ pub fn calculate_deal(
     for c in &cashflows {
         summary.principal += c.principal_cf;
         summary.interest += c.interest_cf;
-        summary.subsidy += c.subsidy_cf;
-        summary.prepayment += c.prepayment_cf;
+        match c.event_type {
+            EventType::Principal => summary.scheduled_principal += c.principal_cf,
+            EventType::Prepayment => summary.prepayment += c.principal_cf,
+            EventType::Interest => summary.main_interest += c.interest_cf,
+            EventType::SubPayment => summary.subsidy += c.interest_cf,
+            _ => {}
+        }
         summary.total_cf += c.total();
+    }
+    if !summary.total_cf.is_finite()
+        || !summary.principal.is_finite()
+        || !summary.interest.is_finite()
+    {
+        crate::domain::error::bail!("non-finite cash-flow summary");
     }
     Ok(DealResult {
         deal_id: deal.deal_id,
         cashflows,
         summary,
+        warnings: deal.warnings.clone(),
     })
 }
 
@@ -92,6 +111,9 @@ pub fn discount_deal(
         summary.pv_prepayment += d.discounted_prepayment_cf;
         summary.npv += d.discounted_total_cf;
         cashflows.push(d);
+    }
+    if !summary.npv.is_finite() {
+        crate::domain::error::bail!("non-finite discounted summary");
     }
     Ok(DiscountedDeal { summary, cashflows })
 }

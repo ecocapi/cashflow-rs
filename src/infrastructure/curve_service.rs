@@ -51,7 +51,10 @@ struct ServiceError {
 impl CurveService {
     pub fn new(base: &str, timeout: Duration) -> Self {
         let agent = ureq::AgentBuilder::new().timeout(timeout).build();
-        Self { base: base.trim_end_matches('/').to_string(), agent }
+        Self {
+            base: base.trim_end_matches('/').to_string(),
+            agent,
+        }
     }
 
     pub fn base_url(&self) -> &str {
@@ -63,9 +66,11 @@ impl CurveService {
         // the last trading day on or before `date` (weekends and holidays have no curve)
         let url = format!("{}/api/v1/curves/{}?on_or_before=true", self.base, date);
         let snapshot: Snapshot = match self.agent.get(&url).call() {
-            Ok(r) => r
-                .into_json()
-                .map_err(|e| Error::new(format!("curve service: unreadable snapshot for {date}: {e}")))?,
+            Ok(r) => r.into_json().map_err(|e| {
+                Error::new(format!(
+                    "curve service: unreadable snapshot for {date}: {e}"
+                ))
+            })?,
             Err(ureq::Error::Status(code, r)) => {
                 let message = r
                     .into_json::<ServiceError>()
@@ -95,10 +100,16 @@ fn to_curves(s: &Snapshot) -> Result<Vec<ServiceCurve>> {
                 .push((days, sc.rate * 100.0));
         }
     }
-    let mut out = vec![ServiceCurve { scenario: "BASE".into(), points: base }];
+    let mut out = vec![ServiceCurve {
+        scenario: "BASE".into(),
+        points: base,
+    }];
     for (scenario, points) in by_scenario {
         if points.len() != s.tenors.len() {
-            bail!("curve service: scenario {scenario} of {} misses tenors", s.date);
+            bail!(
+                "curve service: scenario {scenario} of {} misses tenors",
+                s.date
+            );
         }
         out.push(ServiceCurve { scenario, points });
     }

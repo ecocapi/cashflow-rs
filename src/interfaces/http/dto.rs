@@ -74,6 +74,7 @@ pub struct CurvePointDto {
 #[serde(deny_unknown_fields)]
 pub struct IndicatorDto {
     pub code: String,
+    pub forecast_as_of: Option<String>,
     pub points: Vec<IndicatorPointDto>,
 }
 
@@ -87,9 +88,11 @@ pub struct IndicatorPointDto {
 #[derive(Debug, Serialize)]
 pub struct SummaryDto {
     pub principal: f64,
-    pub interest: f64,
-    pub subsidy: f64,
+    pub scheduled_principal: f64,
     pub prepayment: f64,
+    pub main_interest: f64,
+    pub subsidy: f64,
+    pub interest: f64,
     pub total_cf: f64,
     pub pv_principal: f64,
     pub pv_interest: f64,
@@ -102,9 +105,11 @@ impl From<&DealSummary> for SummaryDto {
     fn from(s: &DealSummary) -> Self {
         Self {
             principal: s.principal,
-            interest: s.interest,
-            subsidy: s.subsidy,
+            scheduled_principal: s.scheduled_principal,
             prepayment: s.prepayment,
+            main_interest: s.main_interest,
+            subsidy: s.subsidy,
+            interest: s.interest,
             total_cf: s.total_cf,
             pv_principal: s.pv_principal,
             pv_interest: s.pv_interest,
@@ -117,6 +122,7 @@ impl From<&DealSummary> for SummaryDto {
 
 #[derive(Debug, Serialize)]
 pub struct CashflowDto {
+    pub event_type: String,
     pub date: String,
     pub principal: f64,
     pub interest: f64,
@@ -140,6 +146,8 @@ pub struct CashflowDto {
 pub struct DealScenarioDto {
     pub scenario: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub delta_npv: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<SummaryDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -150,12 +158,17 @@ pub struct DealScenarioDto {
 #[derive(Debug, Serialize)]
 pub struct DealDto {
     pub deal_id: i64,
+    pub warnings: Vec<crate::domain::model::CalculationWarning>,
     pub scenarios: Vec<DealScenarioDto>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct ScenarioTotalDto {
     pub scenario: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delta_npv: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delta_npv_deals: Option<usize>,
     pub total: SummaryDto,
     pub ok: usize,
     pub failed: usize,
@@ -165,6 +178,8 @@ impl From<&ScenarioTotal> for ScenarioTotalDto {
     fn from(t: &ScenarioTotal) -> Self {
         Self {
             scenario: t.scenario.clone(),
+            delta_npv: None,
+            delta_npv_deals: None,
             total: (&t.total).into(),
             ok: t.ok,
             failed: t.failed,
@@ -177,12 +192,21 @@ pub struct ValuationResponse {
     pub scenarios: Vec<ScenarioTotalDto>,
     pub deals: Vec<DealDto>,
     pub deal_count: usize,
+    pub rejected: Vec<super::portfolio::RejectedDto>,
+    pub rejected_total: usize,
     pub elapsed_ms: f64,
 }
 
 pub fn deal_dto(v: &DealValuation, scenarios: &[String], include_cashflows: bool) -> DealDto {
+    let base_npv = scenarios
+        .iter()
+        .position(|name| name == "BASE")
+        .and_then(|i| v.scenarios.get(i))
+        .and_then(|r| r.as_ref().ok())
+        .map(|d| d.summary.npv);
     DealDto {
         deal_id: v.deal_id,
+        warnings: v.warnings.clone(),
         scenarios: v
             .scenarios
             .iter()
@@ -191,16 +215,18 @@ pub fn deal_dto(v: &DealValuation, scenarios: &[String], include_cashflows: bool
                 Ok(d) => DealScenarioDto {
                     scenario: name.clone(),
                     summary: Some((&d.summary).into()),
+                    delta_npv: base_npv.map(|base| d.summary.npv - base),
                     error: None,
                     cashflows: include_cashflows.then(|| {
                         d.cashflows
                             .iter()
                             .map(|c| CashflowDto {
+                                event_type: c.cashflow.event_type.as_str().to_string(),
                                 date: c.cashflow.cashflow_date.to_string(),
                                 principal: c.cashflow.principal_cf,
                                 interest: c.cashflow.interest_cf,
-                                subsidy: c.cashflow.subsidy_cf,
-                                prepayment: c.cashflow.prepayment_cf,
+                                subsidy: c.cashflow.subsidy_cf(),
+                                prepayment: c.cashflow.prepayment_cf(),
                                 total: c.cashflow.total(),
                                 balance_before: c.cashflow.balance_before,
                                 balance_after: c.cashflow.balance_after,
@@ -220,6 +246,7 @@ pub fn deal_dto(v: &DealValuation, scenarios: &[String], include_cashflows: bool
                 Err(e) => DealScenarioDto {
                     scenario: name.clone(),
                     summary: None,
+                    delta_npv: None,
                     error: Some(e.to_string()),
                     cashflows: None,
                 },

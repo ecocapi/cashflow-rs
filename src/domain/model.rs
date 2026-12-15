@@ -1,5 +1,6 @@
 use crate::domain::dates::{Date, DateExt, DayCount, ScheduleRule};
 use crate::domain::error::{bail, Result};
+use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RateType {
@@ -36,6 +37,35 @@ impl Discriminator {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventType {
+    Interest,
+    SubPayment,
+    Principal,
+    Prepayment,
+    Repricing,
+    SubRepricing,
+}
+
+impl EventType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EventType::Interest => "INTEREST",
+            EventType::SubPayment => "sub_payment",
+            EventType::Principal => "PRINCIPAL",
+            EventType::Prepayment => "PREPAYMENT",
+            EventType::Repricing => "REPRICING",
+            EventType::SubRepricing => "sub_repricing",
+        }
+    }
+}
+
+impl fmt::Display for EventType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lag {
     Months(i32),
     Days(i32),
@@ -44,13 +74,20 @@ pub enum Lag {
 impl Lag {
     pub fn parse(s: &str) -> Result<Lag> {
         let s = s.trim();
-        let (num, unit) = s.split_at(s.len().saturating_sub(1));
+        let unit = s
+            .chars()
+            .last()
+            .ok_or_else(|| crate::domain::error::Error::new("empty lag"))?;
+        if !matches!(unit, 'M' | 'm' | 'D' | 'd') {
+            bail!("unsupported indicator lag: {s:?}");
+        }
+        let num = &s[..s.len() - 1];
         let n: i32 = num.trim_start_matches('+').parse().map_err(|_| {
             crate::domain::error::Error::new(format!("unsupported indicator lag: {s:?}"))
         })?;
         match unit {
-            "M" | "m" => Ok(Lag::Months(n)),
-            "D" | "d" => Ok(Lag::Days(n)),
+            'M' | 'm' if n.unsigned_abs() <= 12_000 => Ok(Lag::Months(n)),
+            'D' | 'd' if n.unsigned_abs() <= 366_000 => Ok(Lag::Days(n)),
             _ => bail!("unsupported indicator lag: {s:?}"),
         }
     }
@@ -91,6 +128,7 @@ pub struct RateSpec {
     pub coefficient: Option<f64>,
     pub indicator_lag: Option<Lag>,
     pub first_repricing_event: Option<bool>,
+    pub opening_rate: Option<(Date, f64)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -112,24 +150,31 @@ pub struct Deal {
     pub principal_payments: Vec<PrincipalPayment>,
     pub product: Option<String>,
     pub behavior_model: Option<String>,
+    pub prepayment: Option<crate::domain::prepayment::PrepaymentConfig>,
+    pub merge_final_stub: bool,
+    pub capitalize_interest: bool,
+    pub warnings: Vec<CalculationWarning>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct CalculationWarning {
+    pub code: String,
+    pub field: String,
+    pub message: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CashFlow {
     pub deal_id: i64,
     pub cashflow_date: Date,
+    pub event_type: EventType,
     pub currency: String,
     pub interest_period_start: Date,
     pub interest_period_end: Date,
-    /// Scheduled (contractual) principal.
+    /// Principal of this event: scheduled (`Principal`) or behavioural (`Prepayment`).
     pub principal_cf: f64,
-    /// Interest paid by the client (main rate leg).
+    /// Interest of this event: client rate (`Interest`) or subsidy leg (`SubPayment`).
     pub interest_cf: f64,
-    /// Interest of the second rate leg (`sub_*` columns): the subsidy paid on top of the
-    /// client rate, e.g. state compensation on subsidised loans.
-    pub subsidy_cf: f64,
-    /// Behavioural prepayment of principal on this date (see `domain::prepayment`).
-    pub prepayment_cf: f64,
     pub balance_before: f64,
     pub balance_after: f64,
 }
@@ -150,6 +195,25 @@ pub struct DiscountedCashFlow {
 
 impl CashFlow {
     pub fn total(&self) -> f64 {
-        self.principal_cf + self.prepayment_cf + self.interest_cf + self.subsidy_cf
+        self.principal_cf + self.interest_cf
+    }
+
+    /// Interest of the second rate leg (`sub_*` columns): the subsidy paid on top of the
+    /// client rate, e.g. state compensation on subsidised loans.
+    pub fn subsidy_cf(&self) -> f64 {
+        if self.event_type == EventType::SubPayment {
+            self.interest_cf
+        } else {
+            0.0
+        }
+    }
+
+    /// Behavioural prepayment of principal (see `domain::prepayment`).
+    pub fn prepayment_cf(&self) -> f64 {
+        if self.event_type == EventType::Prepayment {
+            self.principal_cf
+        } else {
+            0.0
+        }
     }
 }

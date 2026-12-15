@@ -27,7 +27,7 @@ cargo run --release --bin curve_admin -- history --db out/demo_curves.db
 cargo run --release --bin curve_admin -- curves --db out/demo_curves.db
 
 cargo run --release --bin cfcalc -- \
-  --deals data/deals.csv \
+  --deals data/prepayments_deals.csv \
   --indicator CBKEY1M=data/cbkey1m.csv \
   --curve-db out/demo_curves.db \
   --curve-type G_CURVE \

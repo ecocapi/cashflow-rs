@@ -16,7 +16,7 @@ use crate::domain::discounting::DiscountTable;
 use crate::domain::error::{bail, Error, Result};
 use crate::domain::indicators::IndicatorHistory;
 use crate::domain::model::Deal;
-use crate::domain::roll::{balance_on, roll_forward};
+use crate::domain::roll::balance_on;
 use crate::infrastructure::csv_deals::{DealBatch, RejectedRow};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
@@ -72,6 +72,14 @@ pub struct UploadReport {
     pub rejected_total: usize,
     pub rejected: Vec<RejectedRow>,
     pub total: usize,
+    pub warnings: Vec<DealWarning>,
+    pub warnings_total: usize,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct DealWarning {
+    pub deal_id: i64,
+    pub warning: crate::domain::model::CalculationWarning,
 }
 
 #[derive(Debug)]
@@ -84,6 +92,8 @@ pub struct SealReport {
     pub rejected_total: usize,
     pub rejected: Vec<RejectedRow>,
     pub elapsed: Duration,
+    pub warnings: Vec<DealWarning>,
+    pub warnings_total: usize,
 }
 
 /// Curves of one coalition / scenario set, by currency, one table per requested scenario.
@@ -94,7 +104,12 @@ pub struct CurveSetTables {
 
 impl CurveSetTables {
     /// `curves` must contain one curve per (currency, scenario); tables are ordered like `scenarios`.
-    pub fn new(name: String, curves: Vec<ZeroCurve>, scenarios: &[String], max_days: u32) -> Result<Self> {
+    pub fn new(
+        name: String,
+        curves: Vec<ZeroCurve>,
+        scenarios: &[String],
+        max_days: u32,
+    ) -> Result<Self> {
         let mut by_ccy: HashMap<String, HashMap<String, ZeroCurve>> = HashMap::new();
         for c in curves {
             let slot = by_ccy.entry(c.currency.clone()).or_default();
@@ -106,9 +121,11 @@ impl CurveSetTables {
         for (ccy, mut curves) in by_ccy {
             let mut tables = Vec::with_capacity(scenarios.len());
             for s in scenarios {
-                let curve = curves
-                    .remove(s)
-                    .ok_or_else(|| Error::new(format!("curve set {name:?}: no {ccy} curve for scenario {s}")))?;
+                let curve = curves.remove(s).ok_or_else(|| {
+                    Error::new(format!(
+                        "curve set {name:?}: no {ccy} curve for scenario {s}"
+                    ))
+                })?;
                 tables.push(DiscountTable::new(curve, max_days)?);
             }
             by_currency.push((ccy, tables));
@@ -165,6 +182,8 @@ pub struct BehaviourStats {
     pub prepaying: usize,
     /// `code -> (deals, annual CPR)`.
     pub by_model: std::collections::BTreeMap<String, (usize, f64)>,
+    /// Deals prepaying by their own `prepayment_*` settings (the policy does not apply).
+    pub own_settings: usize,
     /// Deals whose model code the policy does not know (kept contractual).
     pub unknown_models: std::collections::BTreeMap<String, usize>,
     pub subsidised: usize,
@@ -197,6 +216,8 @@ struct Inner {
     report_dates: BTreeSet<Date>,
     rejected_total: usize,
     rejected: Vec<RejectedRow>,
+    warnings: Vec<DealWarning>,
+    warnings_total: usize,
     sealed: Option<Sealed>,
 }
 
@@ -228,13 +249,26 @@ impl Portfolio {
 
     pub fn behaviour(&self) -> BehaviourStats {
         let inner = self.inner.read().expect("portfolio lock");
-        let mut s = BehaviourStats { prepayment_enabled: self.cfg.prepayment.is_some(), ..Default::default() };
+        let mut s = BehaviourStats {
+            prepayment_enabled: self.cfg.prepayment.is_some(),
+            ..Default::default()
+        };
         for d in &inner.deals {
             if d.sub_rate_spec.is_some() {
                 s.subsidised += 1;
                 s.subsidised_principal += d.outstanding_principal;
             }
-            let Some(code) = d.behavior_model.as_deref().map(|c| c.trim().to_ascii_uppercase()) else {
+            if d.prepayment.is_some() {
+                // settings of the deal itself (`prepayment_*` columns) win over the policy
+                s.prepaying += 1;
+                s.own_settings += 1;
+                continue;
+            }
+            let Some(code) = d
+                .behavior_model
+                .as_deref()
+                .map(|c| c.trim().to_ascii_uppercase())
+            else {
                 continue;
             };
             match self.cfg.cpr(d) {
@@ -257,7 +291,10 @@ impl Portfolio {
         if inner.sealed.is_some() {
             bail!("portfolio is sealed: deals can no longer be added");
         }
-        let mut report = UploadReport { skipped: batch.skipped, ..Default::default() };
+        let mut report = UploadReport {
+            skipped: batch.skipped,
+            ..Default::default()
+        };
         let mut rejected = batch.rejected;
         inner.deals.reserve(batch.deals.len());
         for deal in batch.deals {
@@ -270,6 +307,15 @@ impl Portfolio {
                 continue;
             }
             inner.report_dates.insert(deal.report_date);
+            for warning in &deal.warnings {
+                report.warnings_total += 1;
+                if report.warnings.len() < MAX_ERRORS {
+                    report.warnings.push(DealWarning {
+                        deal_id: deal.deal_id,
+                        warning: warning.clone(),
+                    });
+                }
+            }
             inner.deals.push(deal);
             report.accepted += 1;
         }
@@ -280,6 +326,11 @@ impl Portfolio {
         rejected.truncate(MAX_ERRORS);
         report.rejected = rejected;
         report.total = inner.deals.len();
+        inner.warnings_total += report.warnings_total;
+        let room = MAX_ERRORS.saturating_sub(inner.warnings.len());
+        inner
+            .warnings
+            .extend(report.warnings.iter().take(room).cloned());
         Ok(report)
     }
 
@@ -314,6 +365,8 @@ impl Portfolio {
             rejected_total: inner.rejected_total,
             rejected: inner.rejected.clone(),
             elapsed: started.elapsed(),
+            warnings: inner.warnings.clone(),
+            warnings_total: inner.warnings_total,
         })
     }
 
@@ -338,19 +391,25 @@ impl Portfolio {
                     Ok(flows) => {
                         p.valid.push(true);
                         for d in dates {
-                            p.balances.push(balance_on(&flows, deal.outstanding_principal, *d));
+                            p.balances
+                                .push(balance_on(&flows, deal.outstanding_principal, *d));
                         }
                         if let Some(last) = flows.last() {
-                            let days = deal.report_date.days_until(last.cashflow_date).max(0) as u32;
+                            let days =
+                                deal.report_date.days_until(last.cashflow_date).max(0) as u32;
                             p.max_days = p.max_days.max(days);
                         }
                     }
                     Err(e) => {
                         p.valid.push(false);
-                        p.balances.extend(std::iter::repeat(f64::NAN).take(dates.len()));
+                        p.balances
+                            .extend(std::iter::repeat_n(f64::NAN, dates.len()));
                         p.failed += 1;
                         if p.failures.len() < MAX_ERRORS {
-                            p.failures.push(DealError { deal_id: deal.deal_id, error: e.to_string() });
+                            p.failures.push(DealError {
+                                deal_id: deal.deal_id,
+                                error: e.to_string(),
+                            });
                         }
                     }
                 }
@@ -358,7 +417,10 @@ impl Portfolio {
             p
         });
         let mut valid = Vec::with_capacity(deals.len());
-        let mut per_date: Vec<Vec<f64>> = dates.iter().map(|_| Vec::with_capacity(deals.len())).collect();
+        let mut per_date: Vec<Vec<f64>> = dates
+            .iter()
+            .map(|_| Vec::with_capacity(deals.len()))
+            .collect();
         let (mut failures, mut failed_total, mut max_days) = (Vec::new(), 0, 0);
         for p in parts {
             for row in p.balances.chunks(dates.len().max(1)) {
@@ -376,7 +438,11 @@ impl Portfolio {
             valid,
             failed_total,
             failures,
-            balances: dates.iter().copied().zip(per_date.into_iter().map(Arc::new)).collect(),
+            balances: dates
+                .iter()
+                .copied()
+                .zip(per_date.into_iter().map(Arc::new))
+                .collect(),
             kept: HashMap::new(),
             max_days_from_report: max_days,
         }
@@ -385,8 +451,15 @@ impl Portfolio {
     fn ensure_balances(&self, dates: &[Date]) -> Result<()> {
         let missing: Vec<Date> = {
             let inner = self.inner.read().expect("portfolio lock");
-            let sealed = inner.sealed.as_ref().ok_or_else(|| Error::new("portfolio is not sealed"))?;
-            dates.iter().copied().filter(|d| !sealed.balances.contains_key(d)).collect()
+            let sealed = inner
+                .sealed
+                .as_ref()
+                .ok_or_else(|| Error::new("portfolio is not sealed"))?;
+            dates
+                .iter()
+                .copied()
+                .filter(|d| !sealed.balances.contains_key(d))
+                .collect()
         };
         if missing.is_empty() {
             return Ok(());
@@ -398,13 +471,20 @@ impl Portfolio {
                 let mut rows = Vec::with_capacity(range.len() * missing.len());
                 for deal in &deals[range] {
                     match build_cashflows(deal, self.indicators.as_ref(), &self.cfg) {
-                        Ok(flows) => rows.extend(missing.iter().map(|d| balance_on(&flows, deal.outstanding_principal, *d))),
-                        Err(_) => rows.extend(std::iter::repeat(f64::NAN).take(missing.len())),
+                        Ok(flows) => rows.extend(
+                            missing
+                                .iter()
+                                .map(|d| balance_on(&flows, deal.outstanding_principal, *d)),
+                        ),
+                        Err(_) => rows.extend(std::iter::repeat_n(f64::NAN, missing.len())),
                     }
                 }
                 rows
             });
-            let mut per_date: Vec<Vec<f64>> = missing.iter().map(|_| Vec::with_capacity(deals.len())).collect();
+            let mut per_date: Vec<Vec<f64>> = missing
+                .iter()
+                .map(|_| Vec::with_capacity(deals.len()))
+                .collect();
             for rows in parts {
                 for row in rows.chunks(missing.len()) {
                     for (k, v) in row.iter().enumerate() {
@@ -425,7 +505,10 @@ impl Portfolio {
     /// Longest cash-flow horizon in days from `as_of`, for sizing discount tables.
     pub fn horizon_days(&self, as_of: Date) -> Result<u32> {
         let inner = self.inner.read().expect("portfolio lock");
-        let sealed = inner.sealed.as_ref().ok_or_else(|| Error::new("portfolio is not sealed: call seal first"))?;
+        let sealed = inner
+            .sealed
+            .as_ref()
+            .ok_or_else(|| Error::new("portfolio is not sealed: call seal first"))?;
         let report = inner.report_dates.iter().next().copied().unwrap_or(as_of);
         let shift = report.days_until(as_of).max(0) as u32;
         Ok(sealed.max_days_from_report.saturating_sub(shift) + 31)
@@ -439,13 +522,23 @@ impl Portfolio {
         }
         self.ensure_balances(&[q.as_of])?;
         let inner = self.inner.read().expect("portfolio lock");
-        let sealed = inner.sealed.as_ref().ok_or_else(|| Error::new("portfolio is not sealed: call seal first"))?;
+        let sealed = inner
+            .sealed
+            .as_ref()
+            .ok_or_else(|| Error::new("portfolio is not sealed: call seal first"))?;
         if let Some(first) = inner.report_dates.iter().next() {
             if q.as_of < *first {
-                bail!("as_of {} is before the portfolio report date {first}", q.as_of);
+                bail!(
+                    "as_of {} is before the portfolio report date {first}",
+                    q.as_of
+                );
             }
         }
-        let balances = sealed.balances.get(&q.as_of).cloned().expect("ensured above");
+        let balances = sealed
+            .balances
+            .get(&q.as_of)
+            .cloned()
+            .expect("ensured above");
         let deals = &inner.deals;
         let (n_sets, n_scen) = (q.sets.len(), q.scenarios.len());
         let base_idx = q.scenarios.iter().position(|s| s == "BASE").unwrap_or(0);
@@ -469,7 +562,11 @@ impl Portfolio {
                 failed: 0,
                 failures: Vec::new(),
                 deals: Vec::new(),
-                kept: if q.keep.is_some() { vec![f64::NAN; range.len()] } else { Vec::new() },
+                kept: if q.keep.is_some() {
+                    vec![f64::NAN; range.len()]
+                } else {
+                    Vec::new()
+                },
             };
             let mut flows: Vec<(u32, f64)> = Vec::new();
             let mut npv = vec![0.0; n_sets * n_scen];
@@ -483,28 +580,17 @@ impl Portfolio {
                         continue;
                     }
                 }
-                let rolled;
-                let state = if q.as_of <= deal.report_date {
-                    if deal.maturity_date <= q.as_of {
-                        p.matured += 1;
-                        continue;
-                    }
-                    deal
-                } else {
-                    match roll_forward(deal, balances[i], q.as_of, self.cfg.cpr(deal).is_some()) {
-                        Some(r) => {
-                            rolled = r;
-                            &rolled
-                        }
-                        None => {
-                            p.matured += 1;
-                            continue;
-                        }
-                    }
-                };
+                if deal.maturity_date <= q.as_of {
+                    p.matured += 1;
+                    continue;
+                }
+                let state = deal;
                 let result = value_one(state, q, &self.indicators, &self.cfg, &mut flows, &mut npv);
                 match result {
-                    Ok(()) => {
+                    Ok(false) => {
+                        p.matured += 1;
+                    }
+                    Ok(true) => {
                         p.valued += 1;
                         for (t, v) in p.totals.iter_mut().zip(&npv) {
                             *t += v;
@@ -516,15 +602,20 @@ impl Portfolio {
                             let sets = if per_deal_all_sets { n_sets } else { 1 };
                             p.deals.push(DealValues {
                                 deal_id: deal.deal_id,
-                                outstanding: state.outstanding_principal,
-                                npv: (0..sets).map(|s| npv[s * n_scen..(s + 1) * n_scen].to_vec()).collect(),
+                                outstanding: balances[i],
+                                npv: (0..sets)
+                                    .map(|s| npv[s * n_scen..(s + 1) * n_scen].to_vec())
+                                    .collect(),
                             });
                         }
                     }
                     Err(e) => {
                         p.failed += 1;
                         if p.failures.len() < MAX_ERRORS {
-                            p.failures.push(DealError { deal_id: deal.deal_id, error: e.to_string() });
+                            p.failures.push(DealError {
+                                deal_id: deal.deal_id,
+                                error: e.to_string(),
+                            });
                         }
                     }
                 }
@@ -542,7 +633,11 @@ impl Portfolio {
             deals: Vec::new(),
             elapsed: Duration::ZERO,
         };
-        let mut kept = if q.keep.is_some() { Vec::with_capacity(deals.len()) } else { Vec::new() };
+        let mut kept = if q.keep.is_some() {
+            Vec::with_capacity(deals.len())
+        } else {
+            Vec::new()
+        };
         for p in parts {
             for (idx, v) in p.totals.iter().enumerate() {
                 out.totals[idx / n_scen][idx % n_scen] += v;
@@ -569,9 +664,18 @@ impl Portfolio {
     /// Deals whose kept NPV changed the most between two valuations.
     pub fn movers(&self, from: &str, to: &str, n: usize) -> Result<Vec<Mover>> {
         let inner = self.inner.read().expect("portfolio lock");
-        let sealed = inner.sealed.as_ref().ok_or_else(|| Error::new("portfolio is not sealed"))?;
-        let a = sealed.kept.get(from).ok_or_else(|| Error::new(format!("no kept valuation {from:?}")))?;
-        let b = sealed.kept.get(to).ok_or_else(|| Error::new(format!("no kept valuation {to:?}")))?;
+        let sealed = inner
+            .sealed
+            .as_ref()
+            .ok_or_else(|| Error::new("portfolio is not sealed"))?;
+        let a = sealed
+            .kept
+            .get(from)
+            .ok_or_else(|| Error::new(format!("no kept valuation {from:?}")))?;
+        let b = sealed
+            .kept
+            .get(to)
+            .ok_or_else(|| Error::new(format!("no kept valuation {to:?}")))?;
         let mut rows: Vec<Mover> = inner
             .deals
             .iter()
@@ -580,7 +684,12 @@ impl Portfolio {
             .map(|(i, d)| {
                 let before = if a[i].is_nan() { 0.0 } else { a[i] };
                 let after = if b[i].is_nan() { 0.0 } else { b[i] };
-                Mover { deal_id: d.deal_id, before, after, change: after - before }
+                Mover {
+                    deal_id: d.deal_id,
+                    before,
+                    after,
+                    change: after - before,
+                }
             })
             .collect();
         let n = n.min(rows.len());
@@ -603,30 +712,51 @@ fn value_one(
     cfg: &CalcConfig,
     flows: &mut Vec<(u32, f64)>,
     npv: &mut [f64],
-) -> Result<()> {
-    let schedule = build_cashflows(deal, indicators, cfg).map_err(|e| e.context(format!("deal_id={}", deal.deal_id)))?;
+) -> Result<bool> {
+    let schedule = build_cashflows(deal, indicators, cfg)
+        .map_err(|e| e.context(format!("deal_id={}", deal.deal_id)))?;
     flows.clear();
     for cf in &schedule {
         let days = q.as_of.days_until(cf.cashflow_date);
-        if days < 0 {
-            bail!("deal_id={}: cash flow date {} is before report date {}", deal.deal_id, cf.cashflow_date, q.as_of);
+        if cf.cashflow_date <= q.as_of && q.as_of > deal.report_date {
+            continue;
         }
-        flows.push((days as u32, cf.total()));
+        if days < 0 {
+            bail!(
+                "deal_id={}: cash flow date {} is before report date {}",
+                deal.deal_id,
+                cf.cashflow_date,
+                q.as_of
+            );
+        }
+        let amount = cf.total();
+        if amount != 0.0 {
+            flows.push((days as u32, amount));
+        }
+    }
+    if flows.is_empty() {
+        return Ok(false);
     }
     let n_scen = q.scenarios.len();
     for (s, set) in q.sets.iter().enumerate() {
-        let tables = set
-            .tables(&deal.currency)
-            .ok_or_else(|| Error::new(format!("deal_id={}: curve set {:?} has no {} curves", deal.deal_id, set.name, deal.currency)))?;
+        let tables = set.tables(&deal.currency).ok_or_else(|| {
+            Error::new(format!(
+                "deal_id={}: curve set {:?} has no {} curves",
+                deal.deal_id, set.name, deal.currency
+            ))
+        })?;
         for (j, table) in tables.iter().enumerate() {
             let mut v = 0.0;
             for (days, amount) in flows.iter() {
                 v += amount * table.factor(*days)?;
             }
+            if !v.is_finite() {
+                bail!("non-finite NPV for deal_id={}", deal.deal_id);
+            }
             npv[s * n_scen + j] = v;
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 pub struct PortfolioStore {
@@ -639,12 +769,29 @@ pub struct PortfolioStore {
 impl PortfolioStore {
     /// Keeps at most `max` portfolios; idle ones are dropped first when room is needed.
     pub fn new(max: usize, idle: Duration) -> Self {
-        Self { map: Mutex::new(HashMap::new()), max: max.max(1), idle, counter: AtomicU64::new(0) }
+        Self {
+            map: Mutex::new(HashMap::new()),
+            max: max.max(1),
+            idle,
+            counter: AtomicU64::new(0),
+        }
     }
 
-    pub fn create(&self, cfg: CalcConfig, indicators: Arc<IndicatorHistory>, threads: usize) -> Arc<Portfolio> {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let id = format!("p{:x}{:04x}", nanos, self.counter.fetch_add(1, Ordering::Relaxed) & 0xffff);
+    pub fn create(
+        &self,
+        cfg: CalcConfig,
+        indicators: Arc<IndicatorHistory>,
+        threads: usize,
+    ) -> Arc<Portfolio> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let id = format!(
+            "p{:x}{:04x}",
+            nanos,
+            self.counter.fetch_add(1, Ordering::Relaxed) & 0xffff
+        );
         let portfolio = Arc::new(Portfolio {
             id: id.clone(),
             cfg,
@@ -655,7 +802,12 @@ impl PortfolioStore {
         });
         let mut map = self.map.lock().expect("store lock");
         let idle = self.idle;
-        map.retain(|_, p| p.last_used.lock().map(|t| t.elapsed() < idle).unwrap_or(false));
+        map.retain(|_, p| {
+            p.last_used
+                .lock()
+                .map(|t| t.elapsed() < idle)
+                .unwrap_or(false)
+        });
         while map.len() >= self.max {
             let oldest = map
                 .iter()

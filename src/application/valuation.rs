@@ -11,6 +11,7 @@ use crate::domain::valuation::{
 #[derive(Debug)]
 pub struct DealValuation {
     pub deal_id: i64,
+    pub warnings: Vec<crate::domain::model::CalculationWarning>,
     /// One entry per requested scenario, in request order.
     pub scenarios: Vec<Result<DiscountedDeal>>,
 }
@@ -87,6 +88,10 @@ impl<'a> ValuationService<'a> {
             .collect();
         DealValuation {
             deal_id: deal.deal_id,
+            warnings: schedule
+                .as_ref()
+                .map(|s| s.warnings.clone())
+                .unwrap_or_default(),
             scenarios,
         }
     }
