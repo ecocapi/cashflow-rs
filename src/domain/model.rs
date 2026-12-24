@@ -1,5 +1,5 @@
-use crate::dates::{Date, DateExt, DayCount, ScheduleRule};
-use crate::error::{bail, Result};
+use crate::domain::dates::{Date, DateExt, DayCount, ScheduleRule};
+use crate::domain::error::{bail, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RateType {
@@ -45,10 +45,9 @@ impl Lag {
     pub fn parse(s: &str) -> Result<Lag> {
         let s = s.trim();
         let (num, unit) = s.split_at(s.len().saturating_sub(1));
-        let n: i32 = num
-            .trim_start_matches('+')
-            .parse()
-            .map_err(|_| crate::error::Error::new(format!("unsupported indicator lag: {s:?}")))?;
+        let n: i32 = num.trim_start_matches('+').parse().map_err(|_| {
+            crate::domain::error::Error::new(format!("unsupported indicator lag: {s:?}"))
+        })?;
         match unit {
             "M" | "m" => Ok(Lag::Months(n)),
             "D" | "d" => Ok(Lag::Days(n)),
@@ -122,8 +121,15 @@ pub struct CashFlow {
     pub currency: String,
     pub interest_period_start: Date,
     pub interest_period_end: Date,
+    /// Scheduled (contractual) principal.
     pub principal_cf: f64,
+    /// Interest paid by the client (main rate leg).
     pub interest_cf: f64,
+    /// Interest of the second rate leg (`sub_*` columns): the subsidy paid on top of the
+    /// client rate, e.g. state compensation on subsidised loans.
+    pub subsidy_cf: f64,
+    /// Behavioural prepayment of principal on this date (see `domain::prepayment`).
+    pub prepayment_cf: f64,
     pub balance_before: f64,
     pub balance_after: f64,
 }
@@ -137,11 +143,13 @@ pub struct DiscountedCashFlow {
     pub discount_factor: f64,
     pub discounted_principal_cf: f64,
     pub discounted_interest_cf: f64,
+    pub discounted_subsidy_cf: f64,
+    pub discounted_prepayment_cf: f64,
     pub discounted_total_cf: f64,
 }
 
 impl CashFlow {
     pub fn total(&self) -> f64 {
-        self.principal_cf + self.interest_cf
+        self.principal_cf + self.prepayment_cf + self.interest_cf + self.subsidy_cf
     }
 }
