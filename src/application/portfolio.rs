@@ -8,15 +8,21 @@
 //! Work is split into blocks of deals that threads pick up from a shared counter, so heavy
 //! deals (30-year mortgages) do not stall a thread; block results are reduced in block
 //! order, so totals are identical from run to run.
+//!
+//! Schedules are built once per block when the portfolio is sealed. Valuations then read them
+//! from memory (up to a budget) or from the cash-flow store, and build only what neither has.
 
-use crate::domain::cashflow::{build_cashflows, CalcConfig};
+use crate::application::schedules::{
+    add_months, block_key, load_block, set_id, set_key, settings_key, with_balance, BlockRef,
+    CashflowSet, CashflowStore, Months, ScheduleBlock,
+};
+use crate::domain::cashflow::CalcConfig;
 use crate::domain::curves::ZeroCurve;
 use crate::domain::dates::{Date, DateExt};
 use crate::domain::discounting::DiscountTable;
 use crate::domain::error::{bail, Error, Result};
 use crate::domain::indicators::IndicatorHistory;
 use crate::domain::model::Deal;
-use crate::domain::roll::balance_on;
 use crate::infrastructure::csv_deals::{DealBatch, RejectedRow};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
@@ -28,6 +34,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const BLOCK: usize = 2048;
 /// Errors kept verbatim per response; the rest are only counted.
 const MAX_ERRORS: usize = 100;
+/// Groups of deals per portfolio: every block of deals keeps its own totals for each.
+const MAX_GROUPS: usize = 64;
 
 /// Runs `f` over `0..n` split into blocks on `threads` threads; results come back in block order.
 fn par_blocks<T: Send>(n: usize, threads: usize, f: impl Fn(Range<usize>) -> T + Sync) -> Vec<T> {
@@ -91,6 +99,10 @@ pub struct SealReport {
     pub report_dates: Vec<Date>,
     pub rejected_total: usize,
     pub rejected: Vec<RejectedRow>,
+    /// Id of the stored cash flows; `None` when they were not stored.
+    pub cashflows: Option<String>,
+    /// Deals whose schedules were found in the store.
+    pub reused: usize,
     pub elapsed: Duration,
     pub warnings: Vec<DealWarning>,
     pub warnings_total: usize,
@@ -161,6 +173,15 @@ pub struct DealValues {
     pub npv: Vec<Vec<f64>>,
 }
 
+/// Totals over the deals uploaded under one group name.
+#[derive(Clone, Debug)]
+pub struct GroupTotals {
+    pub name: String,
+    pub valued: usize,
+    /// `[set][scenario]`, like the portfolio totals.
+    pub totals: Vec<Vec<f64>>,
+}
+
 #[derive(Debug)]
 pub struct ValuationOutcome {
     pub as_of: Date,
@@ -170,6 +191,7 @@ pub struct ValuationOutcome {
     pub failures: Vec<DealError>,
     /// `[set][scenario]` portfolio NPV over deals valued in every set and scenario.
     pub totals: Vec<Vec<f64>>,
+    pub groups: Vec<GroupTotals>,
     pub deals: Vec<DealValues>,
     pub elapsed: Duration,
 }
@@ -207,12 +229,26 @@ struct Sealed {
     /// Per-deal NPV kept by valuations (NaN = not valued).
     kept: HashMap<String, Arc<Vec<f64>>>,
     max_days_from_report: u32,
+    schedules: Vec<BlockSchedules>,
+    cashflows: Option<String>,
+    reused: usize,
+}
+
+/// Where the schedules of one block of deals are.
+struct BlockSchedules {
+    /// In memory while the budget lasts.
+    hot: Option<Arc<ScheduleBlock>>,
+    /// Key in the store, when they are there.
+    stored: Option<String>,
 }
 
 #[derive(Default)]
 struct Inner {
     deals: Vec<Deal>,
     ids: HashSet<i64>,
+    /// Group names, and for every deal its position there plus one (0 = no group).
+    groups: Vec<String>,
+    group_of: Vec<u8>,
     report_dates: BTreeSet<Date>,
     rejected_total: usize,
     rejected: Vec<RejectedRow>,
@@ -226,6 +262,8 @@ pub struct Portfolio {
     cfg: CalcConfig,
     indicators: Arc<IndicatorHistory>,
     threads: usize,
+    store: Option<Arc<dyn CashflowStore>>,
+    memory: usize,
     inner: RwLock<Inner>,
     last_used: Mutex<Instant>,
 }
@@ -286,11 +324,29 @@ impl Portfolio {
 
     /// Adds one parsed batch. Duplicate ids and unparsable rows are rejected individually.
     pub fn upload(&self, batch: DealBatch) -> Result<UploadReport> {
+        self.upload_group(batch, None)
+    }
+
+    /// Like `upload`; valuations also return separate totals of the deals of each `group`.
+    pub fn upload_group(&self, batch: DealBatch, group: Option<&str>) -> Result<UploadReport> {
         self.touch();
         let mut inner = self.inner.write().expect("portfolio lock");
         if inner.sealed.is_some() {
             bail!("portfolio is sealed: deals can no longer be added");
         }
+        let group = match group {
+            None => 0,
+            Some(name) => match inner.groups.iter().position(|g| g == name) {
+                Some(i) => i as u8 + 1,
+                None if inner.groups.len() == MAX_GROUPS => {
+                    bail!("portfolio has more than {MAX_GROUPS} groups")
+                }
+                None => {
+                    inner.groups.push(name.into());
+                    inner.groups.len() as u8
+                }
+            },
+        };
         let mut report = UploadReport {
             skipped: batch.skipped,
             ..Default::default()
@@ -317,6 +373,7 @@ impl Portfolio {
                 }
             }
             inner.deals.push(deal);
+            inner.group_of.push(group);
             report.accepted += 1;
         }
         report.rejected_total = rejected.len();
@@ -350,6 +407,18 @@ impl Portfolio {
         } else {
             let mut inner = self.inner.write().expect("portfolio lock");
             if inner.sealed.is_none() {
+                // upload batches arrive in any order; blocks must not depend on it
+                if !inner.deals.is_sorted_by_key(|d| d.deal_id) {
+                    let mut groups: Vec<(i64, u8)> = inner
+                        .deals
+                        .iter()
+                        .map(|d| d.deal_id)
+                        .zip(inner.group_of.iter().copied())
+                        .collect();
+                    groups.sort_unstable();
+                    inner.group_of = groups.into_iter().map(|(_, g)| g).collect();
+                    inner.deals.sort_by_cached_key(|d| d.deal_id);
+                }
                 let sealed = self.build_sealed(&inner.deals, dates);
                 inner.sealed = Some(sealed);
             }
@@ -364,141 +433,205 @@ impl Portfolio {
             report_dates: inner.report_dates.iter().copied().collect(),
             rejected_total: inner.rejected_total,
             rejected: inner.rejected.clone(),
+            cashflows: sealed.cashflows.clone(),
+            reused: sealed.reused,
             elapsed: started.elapsed(),
             warnings: inner.warnings.clone(),
             warnings_total: inner.warnings_total,
         })
     }
 
+    /// Schedules of a new block: from the store when it has them, else built and stored.
+    fn prepare_block(
+        &self,
+        deals: &[Deal],
+        settings: &str,
+    ) -> (ScheduleBlock, Option<String>, bool) {
+        let build = || ScheduleBlock::build(deals, self.indicators.as_ref(), &self.cfg);
+        let Some(store) = &self.store else {
+            return (build(), None, false);
+        };
+        let key = block_key(settings, deals);
+        if let Ok(Some(block)) = load_block(store.as_ref(), &key) {
+            if block.len() == deals.len() {
+                return (block, Some(key), true);
+            }
+        }
+        let block = build();
+        let stored = store.put(&key, &block.encode()).is_ok();
+        (block, stored.then_some(key), false)
+    }
+
+    fn block_schedules(&self, deals: &[Deal], at: &BlockSchedules) -> Arc<ScheduleBlock> {
+        if let Some(hot) = &at.hot {
+            return hot.clone();
+        }
+        let stored = match (&self.store, &at.stored) {
+            (Some(store), Some(key)) => load_block(store.as_ref(), key).ok().flatten(),
+            _ => None,
+        };
+        Arc::new(
+            stored
+                .filter(|b| b.len() == deals.len())
+                .unwrap_or_else(|| {
+                    ScheduleBlock::build(deals, self.indicators.as_ref(), &self.cfg)
+                }),
+        )
+    }
+
     fn build_sealed(&self, deals: &[Deal], dates: &[Date]) -> Sealed {
         struct Part {
+            schedules: BlockSchedules,
+            reused: usize,
             valid: Vec<bool>,
-            balances: Vec<f64>, // row-major: deal × date
+            balances: Vec<Vec<f64>>,
             failures: Vec<DealError>,
             failed: usize,
             max_days: u32,
+            months: Months,
         }
+        let settings = settings_key(self.indicators.as_ref(), &self.cfg);
+        let used = AtomicUsize::new(0);
         let parts = par_blocks(deals.len(), self.threads, |range| {
-            let mut p = Part {
-                valid: Vec::with_capacity(range.len()),
-                balances: Vec::with_capacity(range.len() * dates.len()),
-                failures: Vec::new(),
-                failed: 0,
-                max_days: 0,
-            };
-            for deal in &deals[range] {
-                match build_cashflows(deal, self.indicators.as_ref(), &self.cfg) {
-                    Ok(flows) => {
-                        p.valid.push(true);
-                        for d in dates {
-                            p.balances
-                                .push(balance_on(&flows, deal.outstanding_principal, *d));
-                        }
-                        if let Some(last) = flows.last() {
-                            let days =
-                                deal.report_date.days_until(last.cashflow_date).max(0) as u32;
-                            p.max_days = p.max_days.max(days);
-                        }
-                    }
-                    Err(e) => {
-                        p.valid.push(false);
-                        p.balances
-                            .extend(std::iter::repeat_n(f64::NAN, dates.len()));
-                        p.failed += 1;
-                        if p.failures.len() < MAX_ERRORS {
-                            p.failures.push(DealError {
-                                deal_id: deal.deal_id,
-                                error: e.to_string(),
-                            });
-                        }
-                    }
-                }
+            let deals = &deals[range];
+            let (block, stored, found) = self.prepare_block(deals, &settings);
+            let mut valid = vec![true; deals.len()];
+            for (i, _) in &block.failures {
+                valid[*i as usize] = false;
             }
-            p
+            let mut months = Months::new();
+            if stored.is_some() {
+                add_months(&mut months, &block);
+            }
+            let bytes = block.bytes();
+            let fits = used.fetch_add(bytes, Ordering::Relaxed) + bytes <= self.memory;
+            Part {
+                reused: if found { deals.len() } else { 0 },
+                balances: balances(&block, &valid, dates),
+                failed: block.failures.len(),
+                failures: block
+                    .failures
+                    .iter()
+                    .take(MAX_ERRORS)
+                    .map(|(i, error)| DealError {
+                        deal_id: deals[*i as usize].deal_id,
+                        error: error.clone(),
+                    })
+                    .collect(),
+                max_days: (0..deals.len())
+                    .map(|i| block.last_day(i).max(0) as u32)
+                    .max()
+                    .unwrap_or(0),
+                valid,
+                months,
+                schedules: BlockSchedules {
+                    hot: fits.then(|| Arc::new(block)),
+                    stored,
+                },
+            }
         });
-        let mut valid = Vec::with_capacity(deals.len());
-        let mut per_date: Vec<Vec<f64>> = dates
-            .iter()
-            .map(|_| Vec::with_capacity(deals.len()))
-            .collect();
-        let (mut failures, mut failed_total, mut max_days) = (Vec::new(), 0, 0);
-        for p in parts {
-            for row in p.balances.chunks(dates.len().max(1)) {
-                for (k, v) in row.iter().enumerate().take(dates.len()) {
-                    per_date[k].push(*v);
-                }
-            }
-            valid.extend(p.valid);
-            failed_total += p.failed;
-            max_days = max_days.max(p.max_days);
-            failures.extend(p.failures);
-        }
-        failures.truncate(MAX_ERRORS);
-        Sealed {
-            valid,
-            failed_total,
-            failures,
-            balances: dates
-                .iter()
-                .copied()
-                .zip(per_date.into_iter().map(Arc::new))
-                .collect(),
+        let mut sealed = Sealed {
+            valid: Vec::with_capacity(deals.len()),
+            failed_total: 0,
+            failures: Vec::new(),
+            balances: HashMap::new(),
             kept: HashMap::new(),
-            max_days_from_report: max_days,
+            max_days_from_report: 0,
+            schedules: Vec::with_capacity(parts.len()),
+            cashflows: None,
+            reused: 0,
+        };
+        let mut months = Months::new();
+        let mut columns = Vec::with_capacity(parts.len());
+        for p in parts {
+            sealed.valid.extend(p.valid);
+            sealed.failed_total += p.failed;
+            sealed.failures.extend(p.failures);
+            sealed.max_days_from_report = sealed.max_days_from_report.max(p.max_days);
+            sealed.schedules.push(p.schedules);
+            sealed.reused += p.reused;
+            columns.push(p.balances);
+            for (month, paid) in p.months {
+                months.entry(month).or_default().merge(&paid);
+            }
         }
+        sealed.failures.truncate(MAX_ERRORS);
+        sealed.balances = join_balances(dates, columns);
+        sealed.cashflows = self.store_set(deals, &sealed, months);
+        sealed
+    }
+
+    /// Stores the portfolio profile; only a set with every block in place gets an id.
+    fn store_set(&self, deals: &[Deal], sealed: &Sealed, months: Months) -> Option<String> {
+        let blocks = sealed
+            .schedules
+            .iter()
+            .zip(deals.chunks(BLOCK))
+            .map(|(at, deals)| {
+                Some(BlockRef {
+                    key: at.stored.clone()?,
+                    first: deals.first()?.deal_id,
+                    last: deals.last()?.deal_id,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let outstanding = deals
+            .iter()
+            .zip(&sealed.valid)
+            .filter(|(_, valid)| **valid)
+            .map(|(d, _)| d.outstanding_principal)
+            .sum();
+        let first_day = |month: i32| {
+            Date::from_ymd_opt(month.div_euclid(12), month.rem_euclid(12) as u32 + 1, 1)
+        };
+        let set = CashflowSet {
+            id: set_id(&blocks),
+            report_date: deals.iter().map(|d| d.report_date).min()?.to_string(),
+            deals: deals.len() - sealed.failed_total,
+            failed: sealed.failed_total,
+            outstanding,
+            months: with_balance(
+                outstanding,
+                months
+                    .into_iter()
+                    .filter_map(|(m, p)| Some((first_day(m)?, p))),
+            ),
+            blocks,
+        };
+        let bytes = serde_json::to_vec(&set).ok()?;
+        self.store.as_ref()?.put(&set_key(&set.id), &bytes).ok()?;
+        Some(set.id)
     }
 
     fn ensure_balances(&self, dates: &[Date]) -> Result<()> {
-        let missing: Vec<Date> = {
+        let (missing, computed) = {
             let inner = self.inner.read().expect("portfolio lock");
             let sealed = inner
                 .sealed
                 .as_ref()
                 .ok_or_else(|| Error::new("portfolio is not sealed"))?;
-            dates
+            let missing: Vec<Date> = dates
                 .iter()
                 .copied()
                 .filter(|d| !sealed.balances.contains_key(d))
-                .collect()
-        };
-        if missing.is_empty() {
-            return Ok(());
-        }
-        let computed: Vec<Vec<f64>> = {
-            let inner = self.inner.read().expect("portfolio lock");
-            let deals = &inner.deals;
-            let parts = par_blocks(deals.len(), self.threads, |range| {
-                let mut rows = Vec::with_capacity(range.len() * missing.len());
-                for deal in &deals[range] {
-                    match build_cashflows(deal, self.indicators.as_ref(), &self.cfg) {
-                        Ok(flows) => rows.extend(
-                            missing
-                                .iter()
-                                .map(|d| balance_on(&flows, deal.outstanding_principal, *d)),
-                        ),
-                        Err(_) => rows.extend(std::iter::repeat_n(f64::NAN, missing.len())),
-                    }
-                }
-                rows
-            });
-            let mut per_date: Vec<Vec<f64>> = missing
-                .iter()
-                .map(|_| Vec::with_capacity(deals.len()))
                 .collect();
-            for rows in parts {
-                for row in rows.chunks(missing.len()) {
-                    for (k, v) in row.iter().enumerate() {
-                        per_date[k].push(*v);
-                    }
-                }
+            if missing.is_empty() {
+                return Ok(());
             }
-            per_date
+            let columns = par_blocks(inner.deals.len(), self.threads, |range| {
+                let block = self.block_schedules(
+                    &inner.deals[range.clone()],
+                    &sealed.schedules[range.start / BLOCK],
+                );
+                balances(&block, &sealed.valid[range], &missing)
+            });
+            let computed = join_balances(&missing, columns);
+            (missing, computed)
         };
         let mut inner = self.inner.write().expect("portfolio lock");
         let sealed = inner.sealed.as_mut().expect("sealed");
-        for (d, v) in missing.into_iter().zip(computed) {
-            sealed.balances.insert(d, Arc::new(v));
-        }
+        debug_assert_eq!(missing.len(), computed.len());
+        sealed.balances.extend(computed);
         Ok(())
     }
 
@@ -541,11 +674,16 @@ impl Portfolio {
             .expect("ensured above");
         let deals = &inner.deals;
         let (n_sets, n_scen) = (q.sets.len(), q.scenarios.len());
+        let n_values = n_sets * n_scen;
+        let n_groups = inner.groups.len();
         let base_idx = q.scenarios.iter().position(|s| s == "BASE").unwrap_or(0);
         let per_deal_all_sets = q.only.is_some();
 
         struct Part {
             totals: Vec<f64>,
+            /// Totals of the groups one after another.
+            group_totals: Vec<f64>,
+            group_valued: Vec<usize>,
             valued: usize,
             matured: usize,
             failed: usize,
@@ -556,7 +694,9 @@ impl Portfolio {
 
         let parts = par_blocks(deals.len(), self.threads, |range| {
             let mut p = Part {
-                totals: vec![0.0; n_sets * n_scen],
+                totals: vec![0.0; n_values],
+                group_totals: vec![0.0; n_groups * n_values],
+                group_valued: vec![0; n_groups],
                 valued: 0,
                 matured: 0,
                 failed: 0,
@@ -569,7 +709,9 @@ impl Portfolio {
                 },
             };
             let mut flows: Vec<(u32, f64)> = Vec::new();
-            let mut npv = vec![0.0; n_sets * n_scen];
+            let mut npv = vec![0.0; n_values];
+            // read on first use: a request for a few deals touches a few blocks
+            let mut block: Option<Arc<ScheduleBlock>> = None;
             for (k, i) in range.clone().enumerate() {
                 let deal = &deals[i];
                 if !sealed.valid[i] {
@@ -584,9 +726,13 @@ impl Portfolio {
                     p.matured += 1;
                     continue;
                 }
-                let state = deal;
-                let result = value_one(state, q, &self.indicators, &self.cfg, &mut flows, &mut npv);
-                match result {
+                let block = block.get_or_insert_with(|| {
+                    self.block_schedules(
+                        &deals[range.clone()],
+                        &sealed.schedules[range.start / BLOCK],
+                    )
+                });
+                match value_one(deal, block, k, q, &mut flows, &mut npv) {
                     Ok(false) => {
                         p.matured += 1;
                     }
@@ -594,6 +740,12 @@ impl Portfolio {
                         p.valued += 1;
                         for (t, v) in p.totals.iter_mut().zip(&npv) {
                             *t += v;
+                        }
+                        if let Some(g) = (inner.group_of[i] as usize).checked_sub(1) {
+                            p.group_valued[g] += 1;
+                            for (t, v) in p.group_totals[g * n_values..].iter_mut().zip(&npv) {
+                                *t += v;
+                            }
                         }
                         if q.keep.is_some() {
                             p.kept[k] = npv[base_idx];
@@ -630,6 +782,15 @@ impl Portfolio {
             failed_total: 0,
             failures: Vec::new(),
             totals: vec![vec![0.0; n_scen]; n_sets],
+            groups: inner
+                .groups
+                .iter()
+                .map(|name| GroupTotals {
+                    name: name.clone(),
+                    valued: 0,
+                    totals: vec![vec![0.0; n_scen]; n_sets],
+                })
+                .collect(),
             deals: Vec::new(),
             elapsed: Duration::ZERO,
         };
@@ -641,6 +802,15 @@ impl Portfolio {
         for p in parts {
             for (idx, v) in p.totals.iter().enumerate() {
                 out.totals[idx / n_scen][idx % n_scen] += v;
+            }
+            for (g, group) in out.groups.iter_mut().enumerate() {
+                group.valued += p.group_valued[g];
+                for (idx, v) in p.group_totals[g * n_values..][..n_values]
+                    .iter()
+                    .enumerate()
+                {
+                    group.totals[idx / n_scen][idx % n_scen] += v;
+                }
             }
             out.valued += p.valued;
             out.matured += p.matured;
@@ -704,34 +874,63 @@ impl Portfolio {
     }
 }
 
-/// Schedule of one (rolled) deal, discounted by every set and scenario into `npv`.
+/// Balances of a block's deals, one column per date (NaN where the schedule failed).
+fn balances(block: &ScheduleBlock, valid: &[bool], dates: &[Date]) -> Vec<Vec<f64>> {
+    dates
+        .iter()
+        .map(|d| {
+            valid
+                .iter()
+                .enumerate()
+                .map(|(i, ok)| {
+                    if *ok {
+                        block.balance_on(i, *d)
+                    } else {
+                        f64::NAN
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn join_balances(dates: &[Date], blocks: Vec<Vec<Vec<f64>>>) -> HashMap<Date, Arc<Vec<f64>>> {
+    dates
+        .iter()
+        .enumerate()
+        .map(|(k, d)| {
+            let column = blocks.iter().flat_map(|b| b[k].iter().copied()).collect();
+            (*d, Arc::new(column))
+        })
+        .collect()
+}
+
+/// Remaining payments of deal `i` of the block, discounted by every set and scenario into `npv`.
 fn value_one(
     deal: &Deal,
+    block: &ScheduleBlock,
+    i: usize,
     q: &ValuationQuery,
-    indicators: &IndicatorHistory,
-    cfg: &CalcConfig,
     flows: &mut Vec<(u32, f64)>,
     npv: &mut [f64],
 ) -> Result<bool> {
-    let schedule = build_cashflows(deal, indicators, cfg)
-        .map_err(|e| e.context(format!("deal_id={}", deal.deal_id)))?;
     flows.clear();
-    for cf in &schedule {
-        let days = q.as_of.days_until(cf.cashflow_date);
-        if cf.cashflow_date <= q.as_of && q.as_of > deal.report_date {
+    let passed = deal.report_date.days_until(q.as_of);
+    for f in block.flows(i) {
+        if f.day <= passed && passed > 0 {
             continue;
         }
+        let days = f.day - passed;
         if days < 0 {
             bail!(
                 "deal_id={}: cash flow date {} is before report date {}",
                 deal.deal_id,
-                cf.cashflow_date,
+                deal.report_date.add_days(f.day),
                 q.as_of
             );
         }
-        let amount = cf.total();
-        if amount != 0.0 {
-            flows.push((days as u32, amount));
+        if f.amount != 0.0 {
+            flows.push((days as u32, f.amount));
         }
     }
     if flows.is_empty() {
@@ -764,7 +963,12 @@ pub struct PortfolioStore {
     max: usize,
     idle: Duration,
     counter: AtomicU64,
+    cashflows: Option<Arc<dyn CashflowStore>>,
+    memory: usize,
 }
+
+/// Schedules kept in memory per portfolio unless configured otherwise.
+pub const DEFAULT_SCHEDULE_MEMORY: usize = 512 * 1024 * 1024;
 
 impl PortfolioStore {
     /// Keeps at most `max` portfolios; idle ones are dropped first when room is needed.
@@ -774,7 +978,20 @@ impl PortfolioStore {
             max: max.max(1),
             idle,
             counter: AtomicU64::new(0),
+            cashflows: None,
+            memory: DEFAULT_SCHEDULE_MEMORY,
         }
+    }
+
+    /// Store for schedules between runs, and the memory one portfolio may take for them.
+    pub fn with_cashflows(mut self, store: Option<Arc<dyn CashflowStore>>, memory: usize) -> Self {
+        self.cashflows = store;
+        self.memory = memory;
+        self
+    }
+
+    pub fn cashflows(&self) -> Option<&Arc<dyn CashflowStore>> {
+        self.cashflows.as_ref()
     }
 
     pub fn create(
@@ -782,6 +999,17 @@ impl PortfolioStore {
         cfg: CalcConfig,
         indicators: Arc<IndicatorHistory>,
         threads: usize,
+    ) -> Arc<Portfolio> {
+        self.create_with(cfg, indicators, threads, true)
+    }
+
+    /// `keep_cashflows: false` is for throwaway portfolios nobody will look at or load again.
+    pub fn create_with(
+        &self,
+        cfg: CalcConfig,
+        indicators: Arc<IndicatorHistory>,
+        threads: usize,
+        keep_cashflows: bool,
     ) -> Arc<Portfolio> {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -797,6 +1025,8 @@ impl PortfolioStore {
             cfg,
             indicators,
             threads: threads.max(1),
+            store: self.cashflows.clone().filter(|_| keep_cashflows),
+            memory: self.memory,
             inner: RwLock::new(Inner::default()),
             last_used: Mutex::new(Instant::now()),
         });

@@ -347,3 +347,53 @@ fn prepaid_portfolio_rolls_to_the_same_value_as_a_direct_schedule() {
     assert!(later.valued > 20);
     assert!(later.totals[0][0].is_finite());
 }
+
+#[test]
+fn groups_get_their_own_totals_in_any_upload_order() {
+    let store = PortfolioStore::new(4, Duration::from_secs(60));
+    let (cols, rows) = csv_rows();
+    let at = "2022-08-31";
+    let scenarios = vec!["BASE".to_string(), "UP".to_string()];
+    let value = |parts: &[(&[Vec<String>], Option<&str>)]| {
+        let p = store.create(CalcConfig::default(), indicators(), 3);
+        for (part, group) in parts {
+            let batch = parse_deal_batch(&cols, part, Some("RUB"), 2).unwrap();
+            p.upload_group(batch, *group).unwrap();
+        }
+        p.seal(&[d(at)]).unwrap();
+        let curves = vec![curve(at, "BASE", 0.08, 0.09), curve(at, "UP", 0.10, 0.11)];
+        p.value(&ValuationQuery {
+            as_of: d(at),
+            sets: vec![CurveSetTables::new("own".into(), curves, &scenarios, 20_000).unwrap()],
+            scenarios: scenarios.clone(),
+            sample: HashSet::new(),
+            only: None,
+            keep: None,
+        })
+        .unwrap()
+    };
+    let third = rows.len() / 3;
+    let (a, b, c) = (&rows[..third], &rows[third..2 * third], &rows[2 * third..]);
+    // the last deals go first, one group comes in two requests, and some deals have no group
+    let all = value(&[
+        (&c[..1], Some("c")),
+        (b, None),
+        (a, Some("a")),
+        (&c[1..], Some("c")),
+    ]);
+    let names: Vec<_> = all.groups.iter().map(|g| g.name.as_str()).collect();
+    assert_eq!(names, ["c", "a"]);
+    for (group, part) in all.groups.iter().zip([c, a]) {
+        let alone = value(&[(part, None)]);
+        assert!(alone.groups.is_empty());
+        assert!(alone.valued > 0);
+        assert_eq!(group.valued, alone.valued);
+        for (got, want) in group.totals[0].iter().zip(&alone.totals[0]) {
+            assert!(
+                (got - want).abs() < 1e-9 * want.abs(),
+                "{}: {got} vs {want}",
+                group.name
+            );
+        }
+    }
+}

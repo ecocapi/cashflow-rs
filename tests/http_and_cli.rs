@@ -267,7 +267,7 @@ fn delta_npv_uses_base_by_name_and_only_compares_matched_deals() {
             .request(
                 "POST",
                 &format!("/api/v1/portfolios/{id}/deals"),
-                json!({"deals":[a]})
+                json!({"deals":[a],"group":"main"})
             )
             .0,
         200
@@ -288,6 +288,12 @@ fn delta_npv_uses_base_by_name_and_only_compares_matched_deals() {
     let set = &valued["sets"][0];
     assert!((set["delta_npv"]["UP"].as_f64().unwrap() - difference).abs() < 1e-8);
     assert_eq!(set["delta_npv"]["BASE"], 0.0);
+    let group = &valued["groups"][0];
+    assert_eq!(
+        (&group["name"], &group["valued"]),
+        (&json!("main"), &json!(1))
+    );
+    assert_eq!(&group["sets"][0], set);
 }
 
 #[test]

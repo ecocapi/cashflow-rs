@@ -1,6 +1,7 @@
 use crate::domain::dates::Date;
 use crate::domain::error::{bail, Error, Result};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 
 pub trait IndicatorSource: Sync {
     fn rate(&self, indicator: &str, fixing_date: Date, report_date: Date) -> Result<f64>;
@@ -63,6 +64,17 @@ impl IndicatorHistory {
             .or_default()
             .insert(as_of, series);
         Ok(())
+    }
+
+    /// Writes every series in a fixed order, so equal histories give equal text.
+    pub fn describe(&self, out: &mut dyn fmt::Write) -> fmt::Result {
+        let series: BTreeMap<_, _> = self.series.iter().collect();
+        let forecasts: BTreeMap<_, BTreeMap<_, _>> = self
+            .forecasts
+            .iter()
+            .map(|(code, curves)| (code, curves.iter().collect()))
+            .collect();
+        write!(out, "{series:?}|{forecasts:?}")
     }
 
     pub fn value_on(&self, indicator: &str, date: Date) -> Result<f64> {

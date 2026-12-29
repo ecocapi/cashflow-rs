@@ -2,7 +2,7 @@ use super::dto::{
     deal_dto, records_to_table, CurveDto, CurvePointDto, ErrorDto, IndicatorDto, PrepaymentDto,
     ScenarioTotalDto, ValuationRequest, ValuationResponse,
 };
-use super::portfolio;
+use super::{cashflows, portfolio};
 use crate::application::portfolio::PortfolioStore;
 use crate::application::valuation::{scenario_totals, ValuationService};
 use crate::domain::cashflow::CalcConfig;
@@ -90,6 +90,11 @@ pub fn router(state: AppState) -> Router {
             post(portfolio::valuations),
         )
         .route("/api/v1/portfolios/{id}/movers", get(portfolio::movers))
+        .route("/api/v1/cashflows/{id}", get(cashflows::portfolio))
+        .route(
+            "/api/v1/cashflows/{id}/deals/{deal_id}",
+            get(cashflows::deal),
+        )
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .with_state(state)
 }
@@ -101,6 +106,7 @@ async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         "version": env!("CARGO_PKG_VERSION"),
         "curve_service": state.curve_service.as_ref().map(|c| c.base_url().to_string()),
         "prepayment_default": state.prepayment.is_some(),
+        "cashflow_store": state.portfolios.cashflows().is_some(),
     }))
 }
 

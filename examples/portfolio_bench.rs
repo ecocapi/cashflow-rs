@@ -1,10 +1,14 @@
 //! Load test of the portfolio engine: `cargo run --release --example portfolio_bench -- deals.csv`
-use cashflow::application::portfolio::{CurveSetTables, PortfolioStore, ValuationQuery};
+use cashflow::application::portfolio::{
+    CurveSetTables, PortfolioStore, ValuationQuery, DEFAULT_SCHEDULE_MEMORY,
+};
+use cashflow::application::schedules::CashflowStore;
 use cashflow::domain::cashflow::CalcConfig;
 use cashflow::domain::curves::{Compounding, CurvePoint, ZeroCurve};
 use cashflow::domain::indicators::IndicatorHistory;
 use cashflow::infrastructure::csv_deals::parse_deal_batch;
 use cashflow::infrastructure::csv_indicators::load_indicator_csv;
+use cashflow::infrastructure::redis_cashflows::RedisCashflows;
 use chrono::{Months, NaiveDate};
 use std::collections::HashSet;
 use std::path::Path;
@@ -42,15 +46,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let path = args
         .next()
-        .ok_or("Usage: portfolio_bench DEALS.csv [--static] [--threads N] [--expect-deals N]")?;
+        .ok_or("Usage: portfolio_bench DEALS.csv [--static] [--threads N] [--expect-deals N] [--redis URL] [--memory-mb N]")?;
     let mut threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
     let mut static_only = false;
     let mut expected = None;
+    let mut redis = None;
+    let mut memory = DEFAULT_SCHEDULE_MEMORY;
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--static" => static_only = true,
+            "--redis" => redis = Some(args.next().ok_or("--redis requires a URL")?),
+            "--memory-mb" => {
+                memory = args
+                    .next()
+                    .ok_or("--memory-mb requires a number")?
+                    .parse::<usize>()?
+                    << 20
+            }
             "--threads" => threads = args.next().ok_or("--threads requires a number")?.parse()?,
             "--expect-deals" => {
                 let count = args
@@ -72,11 +86,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("benchmark: threads={threads}, static_only={static_only}, input={path}");
     let mut h = IndicatorHistory::new();
     load_indicator_csv(&mut h, "CBKEY1M", Path::new("data/cbkey1m.csv"))?;
-    let p = PortfolioStore::new(1, Duration::from_secs(3600)).create(
-        CalcConfig::default(),
-        Arc::new(h),
-        threads,
-    );
+    let store = match redis {
+        Some(url) => {
+            let redis = RedisCashflows::new(&url, Duration::from_secs(3600))?;
+            Some(Arc::new(redis) as Arc<dyn CashflowStore>)
+        }
+        None => None,
+    };
+    let p = PortfolioStore::new(1, Duration::from_secs(3600))
+        .with_cashflows(store, memory)
+        .create(CalcConfig::default(), Arc::new(h), threads);
 
     let t = Instant::now();
     let mut r = csv::ReaderBuilder::new().delimiter(b';').from_path(&path)?;
@@ -133,8 +152,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let t = Instant::now();
     let s = p.seal(&dates)?;
     println!(
-        "seal: valid={} failed={} warnings={} seconds={:.3}",
+        "seal: valid={} reused={} failed={} warnings={} seconds={:.3}",
         s.valid,
+        s.reused,
         s.failed_total,
         s.warnings_total,
         t.elapsed().as_secs_f64()

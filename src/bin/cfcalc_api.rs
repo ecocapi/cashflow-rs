@@ -10,13 +10,18 @@
 //! - `CFCALC_PREPAYMENT` prepayment when a request does not say: `off` (default),
 //!   `standard`, or `CODE=CPR[,CODE=CPR]` on top of the standard rates;
 //! - `CFCALC_CURVES_URL` curve service (curve-parser) for requests that take its curves;
-//! - `CFCALC_CURVES_TIMEOUT_S` its timeout (default 20).
+//! - `CFCALC_CURVES_TIMEOUT_S` its timeout (default 20);
+//! - `CFCALC_REDIS_URL` Redis for cash flows between runs (unset: not kept);
+//! - `CFCALC_CASHFLOW_TTL_H` drop cash flows nobody read for this long (default 720);
+//! - `CFCALC_SCHEDULE_MEMORY_MB` memory one portfolio may take for its schedules (default 512).
 
 use cashflow::application::portfolio::PortfolioStore;
+use cashflow::application::schedules::CashflowStore;
 use cashflow::domain::indicators::IndicatorHistory;
 use cashflow::domain::prepayment::PrepaymentPolicy;
 use cashflow::infrastructure::csv_indicators::load_indicator_csv;
 use cashflow::infrastructure::curve_service::CurveService;
+use cashflow::infrastructure::redis_cashflows::RedisCashflows;
 use cashflow::interfaces::http::{router, AppState};
 use std::path::Path;
 use std::sync::Arc;
@@ -82,13 +87,29 @@ async fn main() {
         .ok()
         .filter(|v| !v.trim().is_empty())
         .map(|url| Arc::new(CurveService::new(&url, Duration::from_secs(curves_timeout))));
+    let ttl_h: u64 = env_or("CFCALC_CASHFLOW_TTL_H", "720")
+        .parse()
+        .unwrap_or(720);
+    let memory_mb: usize = env_or("CFCALC_SCHEDULE_MEMORY_MB", "512")
+        .parse()
+        .unwrap_or(512);
+    let cashflows = match env_or("CFCALC_REDIS_URL", "").trim() {
+        "" => None,
+        url => match RedisCashflows::new(url, Duration::from_secs(ttl_h.max(1) * 3600)) {
+            Ok(store) => Some(Arc::new(store) as Arc<dyn CashflowStore>),
+            Err(e) => {
+                eprintln!("CFCALC_REDIS_URL: {e}");
+                std::process::exit(2);
+            }
+        },
+    };
     let app = router(AppState {
         indicators: Arc::new(indicators),
         threads,
-        portfolios: Arc::new(PortfolioStore::new(
-            max_portfolios,
-            Duration::from_secs(idle),
-        )),
+        portfolios: Arc::new(
+            PortfolioStore::new(max_portfolios, Duration::from_secs(idle))
+                .with_cashflows(cashflows, memory_mb * 1024 * 1024),
+        ),
         prepayment,
         curve_service,
     });

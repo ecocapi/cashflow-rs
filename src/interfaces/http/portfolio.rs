@@ -1,9 +1,9 @@
 //! Portfolio endpoints: upload deals in JSON batches once, then value them many times.
 //!
 //! ```text
-//! POST   /api/v1/portfolios                     {indicators?, act_act_as_365?, prepayment?} -> 201 {id}
-//! POST   /api/v1/portfolios/{id}/deals          {deals: [...], currency?}           -> upload report
-//! POST   /api/v1/portfolios/{id}/seal           {dates: [...]}                      -> base schedules, balances
+//! POST   /api/v1/portfolios                     {indicators?, act_act_as_365?, prepayment?, keep_cashflows?} -> 201 {id}
+//! POST   /api/v1/portfolios/{id}/deals          {deals: [...], currency?, group?}   -> upload report
+//! POST   /api/v1/portfolios/{id}/seal           {dates: [...]}                      -> base schedules, balances, `cashflows` id
 //! POST   /api/v1/portfolios/{id}/valuations     {as_of, curve_sets, scenarios?, sample_ids?, only_ids?, keep?}
 //!        (a curve set may give `curve_date` instead of `curves`: the calculator then takes
 //!        base and scenario curves of that date from the curve service)
@@ -44,6 +44,10 @@ pub struct CreatePortfolioRequest {
     pub act_act_as_365: bool,
     #[serde(default)]
     pub prepayment: Option<PrepaymentDto>,
+    /// Keep the cash flows in the store after the portfolio is gone (default). Turn off for
+    /// intermediate portfolios nobody will look at.
+    #[serde(default)]
+    pub keep_cashflows: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -54,6 +58,10 @@ pub struct UploadRequest {
     /// Keep only deals of this currency; the others are counted as skipped.
     #[serde(default)]
     pub currency: Option<String>,
+    /// Name for the deals of this request (several requests may share it): valuations then
+    /// return separate totals for every name.
+    #[serde(default)]
+    pub group: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -164,6 +172,13 @@ pub struct SetTotalsDto {
 }
 
 #[derive(Debug, Serialize)]
+pub struct GroupTotalsDto {
+    pub name: String,
+    pub valued: usize,
+    pub sets: Vec<SetTotalsDto>,
+}
+
+#[derive(Debug, Serialize)]
 pub struct DealValuesDto {
     pub deal_id: i64,
     pub outstanding: f64,
@@ -173,7 +188,7 @@ pub struct DealValuesDto {
     pub delta_npv: Option<Vec<BTreeMap<String, f64>>>,
 }
 
-async fn blocking<T: Send + 'static>(
+pub async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> std::result::Result<T, ApiError> + Send + 'static,
 ) -> std::result::Result<T, ApiError> {
     tokio::task::spawn_blocking(f).await.map_err(|e| {
@@ -205,7 +220,12 @@ pub async fn create(
         act_act_as_365: req.act_act_as_365,
         prepayment: prepayment_policy(&state, req.prepayment.as_ref())?,
     };
-    let p = state.portfolios.create(cfg, indicators, state.threads);
+    let p = state.portfolios.create_with(
+        cfg,
+        indicators,
+        state.threads,
+        req.keep_cashflows.unwrap_or(true),
+    );
     Ok((StatusCode::CREATED, Json(serde_json::json!({"id": p.id}))))
 }
 
@@ -244,7 +264,9 @@ pub async fn upload(
             .map(str::trim)
             .filter(|c| !c.is_empty());
         let batch = parse_deal_batch(&columns, &rows, currency, p.threads()).map_err(invalid)?;
-        let r = p.upload(batch).map_err(conflict)?;
+        let r = p
+            .upload_group(batch, req.group.as_deref())
+            .map_err(conflict)?;
         Ok(Json(serde_json::json!({
             "accepted": r.accepted,
             "skipped": r.skipped,
@@ -285,6 +307,8 @@ pub async fn seal(
             "rejected_total": r.rejected_total,
             "rejected": r.rejected.iter().map(RejectedDto::from).collect::<Vec<_>>(),
             "behaviour": behaviour_json(&p.behaviour()),
+            "cashflows": r.cashflows,
+            "cashflows_reused": r.reused,
             "elapsed_ms": r.elapsed.as_secs_f64() * 1e3,
             "warnings": r.warnings,
             "warnings_total": r.warnings_total,
@@ -429,14 +453,24 @@ pub async fn valuations(
                 .zip(values.iter().map(|npv| npv - values[base]))
                 .collect::<BTreeMap<_, _>>()
         };
-        let sets: Vec<SetTotalsDto> = q
-            .sets
+        let set_totals = |totals: &[Vec<f64>], valued: usize| -> Vec<SetTotalsDto> {
+            q.sets
+                .iter()
+                .zip(totals)
+                .map(|(s, t)| SetTotalsDto {
+                    name: s.name.clone(),
+                    npv: as_map(t),
+                    delta_npv: base.filter(|_| valued > 0).map(|i| delta_map(t, i)),
+                })
+                .collect()
+        };
+        let groups: Vec<GroupTotalsDto> = out
+            .groups
             .iter()
-            .zip(&out.totals)
-            .map(|(s, t)| SetTotalsDto {
-                name: s.name.clone(),
-                npv: as_map(t),
-                delta_npv: base.filter(|_| out.valued > 0).map(|i| delta_map(t, i)),
+            .map(|g| GroupTotalsDto {
+                name: g.name.clone(),
+                valued: g.valued,
+                sets: set_totals(&g.totals, g.valued),
             })
             .collect();
         let deals: Vec<DealValuesDto> = out
@@ -455,7 +489,8 @@ pub async fn valuations(
             "matured": out.matured,
             "failed_total": out.failed_total,
             "failures": out.failures.iter().map(DealErrorDto::from).collect::<Vec<_>>(),
-            "sets": sets,
+            "sets": set_totals(&out.totals, out.valued),
+            "groups": groups,
             "deals": deals,
             "elapsed_ms": out.elapsed.as_secs_f64() * 1e3,
         })))
